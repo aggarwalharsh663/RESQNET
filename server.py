@@ -51,11 +51,15 @@ ACCOUNT_SPECS = [
 ACTOR_TO_ACCOUNT_ID = {actor: aid for aid, _, actor, _ in ACCOUNT_SPECS}
 IS_PRODUCTION = os.environ.get("RESQNET_ENV", "development").strip().lower() == "production"
 ROTATE_FROM_ENV = os.environ.get("RESQNET_ROTATE_PASSWORDS", "").strip() == "1"
+DATA_KEY = os.environ.get("RESQNET_DATA_KEY", "").strip() or None
+if IS_PRODUCTION and not DATA_KEY:
+    raise RuntimeError("RESQNET_DATA_KEY must be set in production to encrypt callback numbers at rest.")
 
 SESSION_COOKIE = "resqnet_session"
 SESSION_TTL_S = int(os.environ.get("RESQNET_SESSION_TTL_S", "3600"))
 SESSION_IDLE_TTL_S = int(os.environ.get("RESQNET_SESSION_IDLE_TTL_S", "1800"))
 COOKIE_SECURE = os.environ.get("RESQNET_COOKIE_SECURE", "").strip() == "1"
+TRUSTED_PROXY_HOPS = max(0, int(os.environ.get("RESQNET_TRUSTED_PROXY_HOPS", "0") or "0"))
 def _parse_trusted_proxy_networks(raw_csv):
     nets = []
     for item in (raw_csv or "").split(","):
@@ -89,7 +93,7 @@ def _is_trusted_proxy(ip_obj):
         return True
     return any(ip_obj in net for net in TRUSTED_PROXY_NETWORKS)
 
-store = Store(DB_PATH, timeouts=TIMEOUTS)
+store = Store(DB_PATH, timeouts=TIMEOUTS, data_key=DATA_KEY)
 _PASSWORD_DRIFT_WARNINGS = []
 
 
@@ -358,6 +362,8 @@ class Handler(BaseHTTPRequestHandler):
         for ip_obj in reversed(parsed_chain):
             if not _is_trusted_proxy(ip_obj):
                 return str(ip_obj)
+        if TRUSTED_PROXY_HOPS > 0 and len(parsed_chain) >= TRUSTED_PROXY_HOPS:
+            return str(parsed_chain[-TRUSTED_PROXY_HOPS])
         return str(peer_ip)
 
     def _check_origin(self):
@@ -926,6 +932,8 @@ if __name__ == "__main__":
     threading.Thread(target=timer_loop, args=(stop_event,), daemon=True).start()
     httpd = ThreadingHTTPServer((host, port), Handler)
     print(f"RESQNET PoC running on http://{host}:{port}  (synthetic data only, no real dispatch)")
+    if not DATA_KEY:
+        print("WARNING: RESQNET_DATA_KEY is not set; callback numbers are stored unencrypted in dev mode.")
     if _PASSWORD_DRIFT_WARNINGS:
         print("WARNING: Configured RESQNET_PASS_* differs from stored credentials (existing passwords retained):")
         for account_id, env_var in _PASSWORD_DRIFT_WARNINGS:

@@ -5,6 +5,7 @@ All data is synthetic. This prototype never contacts a real emergency service.
 """
 import base64
 import hashlib
+import hmac
 import json
 import math
 import re
@@ -82,17 +83,25 @@ REDACT_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 REDACT_PAN_RE = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b", re.IGNORECASE)
 REDACT_AADHAAR_RE = re.compile(r"\b\d{4}[\s\-]?\d{4}[\s\-]?\d{4}\b")
 MAX_SESSIONS = 10_000
+MAX_SESSIONS_PER_ACCOUNT = 20
 MAX_RATE_LIMIT_KEYS = 20_000
 WITNESS_TOKEN_TTL_S = 7 * 24 * 3600  # 7 days default bearer token lifetime
 REDACT_SUM_ID_RE = re.compile(r"\bSUM-[0-9a-f]{12}\b", re.IGNORECASE)
 REDACT_VEHICLE_RE = re.compile(
     r"\b(?:[A-Z]{2}[\s\-]?\d{1,2}[\s\-]?[A-Z]{1,3}[\s\-]?\d{4})\b"
-    r"|\b(?:reg(?:istration)?|vehicle(?:\s+no\.?)?|plate(?:\s+no\.?)?|number\s*plate)\s*[:#\-]?\s*[A-Z0-9][A-Z0-9\-\s]{4,14}\b",
+    r"|\b(?:reg(?:istration)?(?:\s+no\.?)?|vehicle\s+(?:no\.?|number|reg)|plate(?:\s+no\.?)?|number\s*plate)"
+    r"\s*[:#\-]?\s*(?=[A-Z0-9\-\s]*\d)[A-Z0-9][A-Z0-9\-\s]{3,14}\b",
     re.IGNORECASE,
 )
+_NON_NAME_WORDS = {
+    "is", "was", "has", "had", "in", "on", "at", "needs", "need", "stable", "critical",
+    "conscious", "unconscious", "unresponsive", "alert", "bleeding", "injured", "trapped",
+    "breathing", "not", "unknown", "refused", "dead", "alive", "minor", "major", "severe",
+    "male", "female", "child", "adult", "elderly", "found", "lying", "taken", "shifted",
+}
 REDACT_NAME_LABEL_RE = re.compile(
     r"\b(?:patient(?:\s+name)?|victim(?:\s+name)?|injured(?:\s+person)?|caller(?:\s+name)?|driver(?:\s+name)?|name)"
-    r"\s*(?:is|:|\-)\s*([A-Z][a-zA-Z.'\-]*(?:\s+[A-Z][a-zA-Z.'\-]*){0,3})",
+    r"(?:\s*(?:is|:|\-)\s*|\s+)([A-Z][a-zA-Z.'\-]*(?:\s+[A-Z][a-zA-Z.'\-]*){0,3})",
     re.IGNORECASE,
 )
 REDACT_TITLE_NAME_RE = re.compile(
@@ -211,6 +220,86 @@ def hash_witness_token(token, case_id):
 _DUMMY_WITNESS_HASH = hash_witness_token("invalid-dummy-token", "RQ-0000")
 
 
+def _redact_name_match(m):
+    full = m.group(0)
+    cand = m.group(1)
+    # If there is no explicit punctuation separator (: or - or "is"), skip common status words.
+    prefix = full[: len(full) - len(cand)]
+    has_sep = any(ch in prefix for ch in (":", "-")) or re.search(r"\bis\s+$", prefix, re.IGNORECASE)
+    first_word = cand.split()[0].lower().rstrip(".,;")
+    if not has_sep and first_word in _NON_NAME_WORDS:
+        return full
+    # Also stop before trailing common words like "near", "is", "was" in unpunctuated phrases.
+    if not has_sep:
+        words = cand.split()
+        kept = []
+        for w in words:
+            wl = w.lower().rstrip(".,;")
+            if wl in _NON_NAME_WORDS or wl in ("near", "at", "from", "with", "and", "or", "by", "reports", "reported"):
+                break
+            kept.append(w)
+        if not kept:
+            return full
+        cand = " ".join(kept)
+    return full.replace(cand, "[redacted-name]", 1)
+
+
+def _derive_subkey(master_key_bytes, label):
+    return hmac.new(master_key_bytes, label.encode("utf-8"), hashlib.sha256).digest()
+
+
+def _xor_keystream(key, nonce, data):
+    out = bytearray(len(data))
+    counter = 0
+    pos = 0
+    while pos < len(data):
+        block = hashlib.sha256(key + nonce + counter.to_bytes(4, "big")).digest()
+        take = min(len(block), len(data) - pos)
+        for i in range(take):
+            out[pos + i] = data[pos + i] ^ block[i]
+        pos += take
+        counter += 1
+    return bytes(out)
+
+
+def encrypt_callback(plaintext, master_key_bytes):
+    """Stdlib Encrypt-then-MAC (SHA-256 counter keystream + HMAC-SHA256) returning enc1:<nonce>:<ct>:<tag>."""
+    raw = str(plaintext or "").encode("utf-8")
+    enc_key = _derive_subkey(master_key_bytes, "resqnet-cb-enc-v1")
+    mac_key = _derive_subkey(master_key_bytes, "resqnet-cb-mac-v1")
+    nonce = secrets.token_bytes(16)
+    ct = _xor_keystream(enc_key, nonce, raw)
+    tag = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()
+    return f"enc1:{nonce.hex()}:{ct.hex()}:{tag.hex()}"
+
+
+def decrypt_callback(value, master_key_bytes):
+    """Decrypt enc1:... ciphertext; return legacy plaintext unchanged when not prefixed with enc1:."""
+    if not isinstance(value, str) or not value.startswith("enc1:"):
+        return value
+    if not master_key_bytes:
+        raise RuleError("RESQNET_DATA_KEY is required to decrypt callback records")
+    parts = value.split(":")
+    if len(parts) != 4:
+        raise RuleError("Corrupted encrypted callback record")
+    _, n_hex, c_hex, t_hex = parts
+    nonce = bytes.fromhex(n_hex)
+    ct = bytes.fromhex(c_hex)
+    tag = bytes.fromhex(t_hex)
+    enc_key = _derive_subkey(master_key_bytes, "resqnet-cb-enc-v1")
+    mac_key = _derive_subkey(master_key_bytes, "resqnet-cb-mac-v1")
+    expected = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected):
+        raise RuleError("Encrypted callback authentication failed")
+    return _xor_keystream(enc_key, nonce, ct).decode("utf-8")
+
+
+def callback_blind_index(callback, master_key_bytes):
+    """Deterministic HMAC-SHA256 blind index for rate limiting encrypted callbacks."""
+    idx_key = _derive_subkey(master_key_bytes, "resqnet-cb-idx-v1")
+    return hmac.new(idx_key, str(callback or "").encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 def redact_sensitive(text):
     """Unicode-normalized, deterministic defense-in-depth redaction for PII, clinical, and transport identifiers.
 
@@ -238,7 +327,7 @@ def redact_sensitive(text):
         digits = sum(ch.isdigit() for ch in m.group(0))
         return "[redacted-phone]" if digits >= 8 else m.group(0)
     s = REDACT_PHONE_RE.sub(_mask_phone_match, s)
-    s = REDACT_NAME_LABEL_RE.sub(lambda m: m.group(0).replace(m.group(1), "[redacted-name]"), s)
+    s = REDACT_NAME_LABEL_RE.sub(_redact_name_match, s)
     s = REDACT_TITLE_NAME_RE.sub("[redacted-name]", s)
     s = REDACT_CLINICAL_RE.sub("[redacted-clinical]", s)
     s = REDACT_ADDR_RE.sub("[redacted-address]", s)
@@ -372,6 +461,7 @@ CREATE TABLE IF NOT EXISTS cases (
   accuracy_m REAL NOT NULL DEFAULT 0,
   landmark TEXT DEFAULT '',
   callback TEXT NOT NULL,
+  callback_hmac TEXT DEFAULT '',
   incident_type TEXT NOT NULL,
   context TEXT DEFAULT '',
   media_consent INTEGER DEFAULT 0,
@@ -466,7 +556,11 @@ END;
 
 class Store:
     def __init__(self, path=":memory:", clock=time.time, timeouts=None, start_number=1042,
-                 require_escalation_for_stalled=True):
+                 require_escalation_for_stalled=True, data_key=None):
+        self._data_key = None
+        if data_key:
+            dk = data_key.encode("utf-8") if isinstance(data_key, str) else bytes(data_key)
+            self._data_key = hashlib.sha256(dk).digest()
         self.db = sqlite3.connect(path, check_same_thread=False, timeout=5.0, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         if path != ":memory:":
@@ -514,6 +608,19 @@ class Store:
             self.db.execute("ALTER TABLE cases ADD COLUMN witness_token_expires_at REAL")
         if "witness_token_revoked" not in case_cols:
             self.db.execute("ALTER TABLE cases ADD COLUMN witness_token_revoked INTEGER NOT NULL DEFAULT 0")
+        if "callback_hmac" not in case_cols:
+            self.db.execute("ALTER TABLE cases ADD COLUMN callback_hmac TEXT DEFAULT ''")
+        self.db.execute("CREATE INDEX IF NOT EXISTS idx_cases_callback_hmac_created ON cases(callback_hmac, created)")
+        # Encrypt any legacy plaintext callback rows when RESQNET_DATA_KEY / data_key is configured.
+        if self._data_key:
+            plain_cbs = self.db.execute(
+                "SELECT id, callback FROM cases WHERE callback != '' AND callback NOT LIKE 'enc1:%'"
+            ).fetchall()
+            for pc_id, pc_val in plain_cbs:
+                self.db.execute(
+                    "UPDATE cases SET callback=?, callback_hmac=? WHERE id=?",
+                    (encrypt_callback(pc_val, self._data_key), callback_blind_index(pc_val, self._data_key), pc_id),
+                )
         # Migrate any legacy plaintext witness tokens to case-bound SHA-256 digests in place.
         plain_toks = self.db.execute(
             "SELECT id, witness_token FROM cases WHERE witness_token NOT LIKE 'sha256:%'"
@@ -842,7 +949,8 @@ class Store:
 
     # ------------------------------------------------------------ durable bounded sessions
     def create_session(self, account_id, role, actor, ttl_s=3600, idle_ttl_s=1800,
-                       password_version=None, must_change_password=False, max_sessions=MAX_SESSIONS):
+                       password_version=None, must_change_password=False,
+                       max_sessions=MAX_SESSIONS, max_per_account=MAX_SESSIONS_PER_ACCOUNT):
         """Create a CSPRNG session storing only its SHA-256 digest, with idle + absolute expiry."""
         now = self.clock()
         token = secrets.token_urlsafe(32)
@@ -856,6 +964,11 @@ class Store:
                     "DELETE FROM sessions WHERE expires_at <= ? OR idle_expires_at <= ?",
                     (now, now),
                 )
+                acct_cnt = self.db.execute(
+                    "SELECT COUNT(*) FROM sessions WHERE account_id=?", (account_id,)
+                ).fetchone()[0]
+                if acct_cnt >= max_per_account:
+                    raise SessionCapacityError("Account session limit reached; please sign out of an existing session.")
                 cnt = self.db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
                 if cnt >= max_sessions:
                     raise SessionCapacityError("Session capacity reached; please sign out of an existing session or try again later.")
@@ -1035,12 +1148,19 @@ class Store:
             (event_id, cid, self.clock(), role, actor, action, frm, to, clean_reason, str(correlation_id or "")[:64]),
         )
 
+    def _decode_case_row(self, row):
+        d = dict(row)
+        if "callback" in d:
+            d["callback"] = decrypt_callback(d["callback"], self._data_key)
+        d.pop("callback_hmac", None)
+        return d
+
     def get(self, cid):
         with self.lock:
             row = self.db.execute("SELECT * FROM cases WHERE id=?", (cid,)).fetchone()
             if not row:
                 raise NotFoundError(f"No case {cid}")
-            return dict(row)
+            return self._decode_case_row(row)
 
     def events(self, cid=None, limit=None, offset=0, sort="seq_asc"):
         order = EVENT_SORT_MAP.get(sort)
@@ -1058,7 +1178,7 @@ class Store:
                 offset = max(0, int(offset))
                 q += " LIMIT ? OFFSET ?"
                 params.extend([limit, offset])
-            return [dict(r) for r in self.db.execute(q, params)]
+            return [self._decode_case_row(r) for r in self.db.execute(q, params)]
 
     def count_events(self, cid=None):
         with self.lock:
@@ -1082,7 +1202,7 @@ class Store:
                 offset = max(0, int(offset))
                 q += " LIMIT ? OFFSET ?"
                 params.extend([limit, offset])
-            return [dict(r) for r in self.db.execute(q, params)]
+            return [self._decode_case_row(r) for r in self.db.execute(q, params)]
 
     def count_cases(self, state=None):
         with self.lock:
@@ -1149,10 +1269,20 @@ class Store:
                     replay = self._check_or_replay_idempotency_in_tx(scope, owner_id, idem_key, fingerprint, now)
                     if replay is not None:
                         return "replay", replay
-                n = self.db.execute(
-                    "SELECT COUNT(*) FROM cases WHERE callback=? AND created>?",
-                    (callback, since),
-                ).fetchone()[0]
+                if self._data_key:
+                    cb_hmac = callback_blind_index(callback, self._data_key)
+                    n = self.db.execute(
+                        "SELECT COUNT(*) FROM cases WHERE callback_hmac=? AND created>?",
+                        (cb_hmac, since),
+                    ).fetchone()[0]
+                    stored_cb = encrypt_callback(callback, self._data_key)
+                else:
+                    cb_hmac = ""
+                    n = self.db.execute(
+                        "SELECT COUNT(*) FROM cases WHERE callback=? AND created>?",
+                        (callback, since),
+                    ).fetchone()[0]
+                    stored_cb = callback
                 if n >= 3:
                     raise RateLimitError("Too many reports from this number. Please call 112 directly.")
                 cid = self._next_id()
@@ -1162,10 +1292,10 @@ class Store:
                 init_owner = str(owner_actor).strip() if owner_actor else "unassigned"
                 init_owner_id = str(owner_account_id or "").strip() if owner_actor else ""
                 self.db.execute(
-                    "INSERT INTO cases(id,created,state,owner,owner_account_id,version,lat,lon,accuracy_m,landmark,callback,"
+                    "INSERT INTO cases(id,created,state,owner,owner_account_id,version,lat,lon,accuracy_m,landmark,callback,callback_hmac,"
                     "incident_type,context,media_consent,witness_token,witness_token_expires_at,witness_token_revoked,last_update)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (cid, now, RECEIVED, init_owner, init_owner_id, 1, lat, lon, acc, clean_landmark, callback,
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (cid, now, RECEIVED, init_owner, init_owner_id, 1, lat, lon, acc, clean_landmark, stored_cb, cb_hmac,
                      incident_type, clean_context, consent, token_hash, token_exp, 0, now),
                 )
                 self._event(cid, "witness", "witness-app", "submit", "", RECEIVED, correlation_id=correlation_id)
@@ -1684,7 +1814,7 @@ class Store:
                     f" FROM cases WHERE responder=? AND state IN (?, ?, ?, ?) ORDER BY {order} LIMIT ? OFFSET ?",
                     (actor, *allowed_states, limit, offset),
                 ).fetchall()
-            return [dict(r) for r in rows]
+            return [self._decode_case_row(r) for r in rows]
 
     def count_facility_cases(self, actor, state=None):
         with self.lock:
@@ -1871,15 +2001,17 @@ class Store:
                 ev = []
                 events_truncated = False
                 if case_ids:
-                    # Chunk IN (...) clauses to stay well within SQLite's variable limit.
+                    # Chunk IN (...) clauses and bound each chunk with LIMIT max_events + 1
+                    # so SQLite never loads unbounded event histories into memory.
                     rows = []
+                    fetch_lim = max_events + 1
                     for i in range(0, len(case_ids), 500):
                         chunk = case_ids[i:i + 500]
                         ph = ",".join("?" for _ in chunk)
                         rows.extend(
                             dict(r) for r in self.db.execute(
-                                f"SELECT * FROM events WHERE case_id IN ({ph}) ORDER BY seq ASC",
-                                tuple(chunk),
+                                f"SELECT * FROM events WHERE case_id IN ({ph}) ORDER BY seq ASC LIMIT ?",
+                                (*chunk, fetch_lim),
                             )
                         )
                     rows.sort(key=lambda r: r["seq"])

@@ -62,7 +62,7 @@ py -m unittest discover -s tests -t .
 
 *(On Linux/macOS, substitute `python3` for `py`.)*
 
-Currently **155 automated tests** across 28 test modules cover core state-machine rules, individual per-account authentication & anti-impersonation, persistent password rotation, server-enforced `must_change_password`, real operator ownership & reassignment, mandatory closure reasons & state-based note/escalation policies, facility summary reassignment & dual timers, crash-atomic single-transaction idempotency, SQL-aggregated metrics & full frontend/backend pagination, TOCTOU duplicate gating, deterministic timeout races, hashed witness tokens & existence-oracle closure, hardened redaction, durable bounded SQLite sessions/rate limits (fail-closed capacity, no active eviction) & CIDR-validated trusted proxies, strict legacy session rejection, HTTP hardening, and clean release packaging.
+Currently **160 automated tests** across 29 test modules cover core state-machine rules, individual per-account authentication & anti-impersonation, persistent password rotation, server-enforced `must_change_password`, real operator ownership & reassignment, mandatory closure reasons & state-based note/escalation policies, facility summary reassignment & dual timers, crash-atomic single-transaction idempotency, SQL-aggregated metrics & full frontend/backend pagination, TOCTOU duplicate gating, deterministic timeout races, hashed witness tokens & existence-oracle closure, hardened redaction, durable bounded SQLite sessions/rate limits (fail-closed capacity, no active eviction) & CIDR-validated trusted proxies, strict legacy session rejection, HTTP hardening, and clean release packaging.
 
 ### Clean release packaging
 
@@ -155,7 +155,7 @@ resqnet-poc/
   simulate.py                      Scripted synthetic run with simulated clock
   resqnet/core.py                  SQLite store, auth, sessions, rate limits, idempotency, state machine, metrics
   static/                          No-build SPA (index.html, app.js, style.css)
-  tests/                           155 unit, security, API, perf & concurrency tests
+  tests/                           160 unit, security, API, perf & concurrency tests
   LICENSE                          MIT License
   .gitignore / .gitattributes      Repo hygiene & line-ending config
 ```
@@ -166,7 +166,7 @@ resqnet-poc/
 
 - **Single-host SQLite WAL:** Durable SQLite WAL storage safely supports multiple processes sharing one local filesystem (`sessions`, `rate_limits`, `idempotency_keys`, `cases`, `events`), but is **not** a distributed multi-host store; horizontal multi-node deployments require Redis/PostgreSQL.
 - **No built-in TLS or IdP/MFA:** Terminate TLS at a reverse proxy with `RESQNET_COOKIE_SECURE=1` and configure `RESQNET_TRUSTED_PROXIES` outside `127.0.0.1`. Replace local PBKDF2 accounts with OAuth2/OIDC + MFA before any live pilot.
-- **Plaintext callback storage:** `callback` numbers remain stored in plaintext in SQLite so operators can place callbacks; production deployments should enable encryption at rest.
+- **Callback encryption at rest:** When `RESQNET_DATA_KEY` is configured (required when `RESQNET_ENV=production`), `callback` numbers are encrypted in SQLite using stdlib Encrypt-then-MAC (`enc1:<nonce>:<ct>:<hmac>`) with an HMAC-SHA256 `callback_hmac` blind index for rate limiting. In dev mode without `RESQNET_DATA_KEY`, plaintext is kept with a startup warning.
 - **Regex redaction limits:** Free-text redaction is defense-in-depth and can both miss novel phrasing and over-redact unrelated digit runs (e.g., 8+ consecutive digits inside hex IDs).
 - **Not legally certified:** Privacy, telecom, health-data, and emergency-service compliance must be reviewed with qualified stakeholders before any pilot.
 
