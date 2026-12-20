@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RESQNET · Proof of Concept</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header id="appHeader">
+  <div class="header-inner">
+    <div class="brand">
+      <b>RESQNET</b>
+      <span>Every hand-off, visible.</span>
+    </div>
+    <nav id="tabs" role="tablist" aria-label="RESQNET roles">
+      <button data-tab="witness" role="tab" aria-selected="true" class="on">1 · Witness</button>
+      <button data-tab="operator" role="tab" aria-selected="false">2 · Operator</button>
+      <button data-tab="responder" role="tab" aria-selected="false">3 · Responder</button>
+      <button data-tab="facility" role="tab" aria-selected="false">4 · Facility</button>
+      <button data-tab="audit" role="tab" aria-selected="false">Audit &amp; metrics</button>
+    </nav>
+    <div class="sim"><span class="sim-dot" aria-hidden="true"></span>SIMULATION · SYNTHETIC DATA · NO REAL DISPATCH</div>
+  </div>
+  <div class="scroll-progress" aria-hidden="true"><div id="scrollBar"></div></div>
+</header>
+
+<main>
+<!-- WITNESS -->
+<section id="witness" class="tab on" role="tabpanel">
+  <div class="witness-layout">
+    <div class="phone reveal reveal-up">
+      <div class="phone-top" aria-hidden="true">
+        <span class="phone-time">LIVE</span>
+        <span class="phone-notch"></span>
+        <span class="phone-sig">SOS</span>
+      </div>
+      <div class="phone-body">
+        <div class="phone-head">
+          <h3>RESQNET SOS</h3>
+          <span class="live-badge"><span class="live-dot"></span>Ready</span>
+        </div>
+        <a class="call" href="tel:112">CALL 112 NOW IF ANYONE IS IN DANGER</a>
+        <p class="hint">Do not delay that call to complete this form.</p>
+        <form id="report">
+          <label>Location</label>
+          <div class="row2">
+            <button type="button" id="gps" class="btn-soft">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.5"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
+              Use my GPS
+            </button>
+            <button type="button" id="demoLoc" class="btn-soft">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>
+              Use demo location
+            </button>
+          </div>
+          <div class="row2">
+            <input name="lat" placeholder="Latitude" inputmode="decimal" required>
+            <input name="lon" placeholder="Longitude" inputmode="decimal" required>
+          </div>
+          <input name="accuracy_m" placeholder="Accuracy (m)" inputmode="decimal">
+          <input name="landmark" placeholder="Landmark to correct the pin (optional)" maxlength="120">
+          <label>Callback number</label>
+          <input name="callback" placeholder="+91 98XXXXXXXX" maxlength="20" required>
+          <label>Incident</label>
+          <select name="incident_type" required>
+            <option value="road_crash">Road crash</option>
+            <option value="pedestrian_hit">Pedestrian hit</option>
+            <option value="two_wheeler_crash">Two-wheeler crash</option>
+            <option value="vehicle_fire">Vehicle fire</option>
+            <option value="other">Other</option>
+          </select>
+          <input name="context" placeholder="Anything else? (optional, nothing clinical needed)" maxlength="280">
+          <label class="chk"><input type="checkbox" name="media_consent"> I agree to share a photo or voice note later</label>
+          <button class="primary" type="submit" id="submitBtn">SUBMIT REPORT</button>
+        </form>
+        <div id="receipt"></div>
+      </div>
+    </div>
+
+    <aside class="explain">
+      <div class="hero-copy reveal reveal-up" data-delay="1">
+        <span class="eyebrow">Emergency coordination layer</span>
+        <h2>Report quickly. Call first.</h2>
+        <p class="lead">Only three things are required: location, a callback number and the incident type. Nothing clinical.</p>
+      </div>
+
+      <div class="principle-list">
+        <article class="principle-card reveal reveal-up" data-delay="2">
+          <span class="p-num">01</span>
+          <div>
+            <h3>One accountable case record</h3>
+            <p>The report creates one case record and hands it to a named human operator. The witness can watch its status live.</p>
+          </div>
+        </article>
+        <article class="principle-card reveal reveal-up" data-delay="3">
+          <span class="p-num">02</span>
+          <div>
+            <h3>Abuse deterrence built in</h3>
+            <p>Rate limit: 3 reports per number per 10 minutes, to deter false reports while keeping emergency calling unblocked.</p>
+          </div>
+        </article>
+        <article class="principle-card reveal reveal-up" data-delay="4">
+          <span class="p-num">03</span>
+          <div>
+            <h3>Human checks, no silent closure</h3>
+            <p>Exceptions like declined or stalled tasks return directly to the operator with a timestamp and recorded reason.</p>
+          </div>
+        </article>
+      </div>
+
+      <div class="handoff-strip reveal reveal-up" data-delay="5">
+        <div class="strip-title">How every hand-off stays visible</div>
+        <div class="flow-grid">
+          <div class="flow-step reveal reveal-scale" data-delay="1">
+            <b>1 · Witness</b>
+            <span>Submits location, callback &amp; type</span>
+          </div>
+          <div class="flow-arrow" aria-hidden="true">→</div>
+          <div class="flow-step reveal reveal-scale" data-delay="2">
+            <b>2 · Operator</b>
+            <span>Verifies, approves &amp; assigns task</span>
+          </div>
+          <div class="flow-arrow" aria-hidden="true">→</div>
+          <div class="flow-step reveal reveal-scale" data-delay="3">
+            <b>3 · Responder</b>
+            <span>Accepts, travels &amp; reports arrival</span>
+          </div>
+          <div class="flow-arrow" aria-hidden="true">→</div>
+          <div class="flow-step reveal reveal-scale" data-delay="4">
+            <b>4 · Facility</b>
+            <span>Explicitly acknowledges receipt</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="scope-box reveal reveal-up" data-delay="6">
+        <div class="scope-grid">
+          <div class="scope-item">
+            <b>3 fields</b>
+            <span>Minimum needed to open a case</span>
+          </div>
+          <div class="scope-item">
+            <b>4 roles</b>
+            <span>Least-privilege view per participant</span>
+          </div>
+          <div class="scope-item">
+            <b>100%</b>
+            <span>State changes attributed with actor &amp; time</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </div>
+</section>
+
+<!-- OPERATOR -->
+<section id="operator" class="tab" role="tabpanel">
+  <div class="auth-panel" data-auth-panel="operator"></div>
+  <div class="cols reveal reveal-up" data-auth-content="operator">
+    <div class="list">
+      <div class="listhead">
+        <div>
+          <h3>Active incidents</h3>
+          <span class="sub-count" id="caseCount">0 cases</span>
+        </div>
+        <button id="seed" class="small">Load 2 demo reports</button>
+      </div>
+      <div id="caseList"></div>
+      <div class="pager" id="casePager"></div>
+    </div>
+    <div class="detail" id="caseDetail">
+      <div class="empty-state">
+        <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10M7 13h6"/></svg>
+        <p class="muted">Select a case to inspect details and actions.</p>
+      </div>
+    </div>
+    <div class="timeline" id="caseTimeline">
+      <h3>Case timeline</h3>
+      <p class="muted-dark">Timeline events appear here once a case is selected.</p>
+    </div>
+  </div>
+</section>
+
+<!-- RESPONDER -->
+<section id="responder" class="tab" role="tabpanel">
+  <div class="auth-panel" data-auth-panel="responder"></div>
+  <div id="tasks" class="cards" data-auth-content="responder"></div>
+</section>
+
+<!-- FACILITY -->
+<section id="facility" class="tab" role="tabpanel">
+  <div class="auth-panel" data-auth-panel="facility"></div>
+  <div id="handoffs" class="cards" data-auth-content="facility"></div>
+</section>
+
+<!-- AUDIT -->
+<section id="audit" class="tab" role="tabpanel">
+  <div class="auth-panel" data-auth-panel="operator"></div>
+  <div data-auth-content="operator">
+    <div id="metrics" class="metrics"></div>
+    <div class="bar audit-bar reveal reveal-up">
+      <input id="auditSearch" class="search-input" type="search" placeholder="Filter by case, role, actor, action or reason…">
+      <button id="export" class="small">Download redacted export (JSON)</button>
+    </div>
+    <div class="table-wrap reveal reveal-up">
+      <table id="auditTable"></table>
+    </div>
+    <div class="pager" id="auditPager"></div>
+  </div>
+</section>
+</main>
+
+<div id="modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modalTitle" hidden>
+  <div class="modal-card">
+    <h3 id="modalTitle">Action required</h3>
+    <p id="modalPrompt" class="modal-desc"></p>
+    <div id="modalTargetWrap" hidden>
+      <label class="modal-label" for="modalTarget">Merge into case</label>
+      <select id="modalTarget"></select>
+    </div>
+    <label class="modal-label" for="modalInput">Reason</label>
+    <input id="modalInput" type="text" maxlength="500" placeholder="Enter reason…">
+    <div class="modal-actions">
+      <button type="button" id="modalCancel">Cancel</button>
+      <button type="button" id="modalConfirm" class="green">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
