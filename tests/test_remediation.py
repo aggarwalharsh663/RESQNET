@@ -187,11 +187,12 @@ class RemediationHttpTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls._orig_store = server.store
-        cls._orig_pass = dict(server.PASSCODES)
-        server.PASSCODES["operator"] = "test-op-pass-123"
-        server.PASSCODES["responder"] = "test-resp-pass-123"
-        server.PASSCODES["facility"] = "test-fac-pass-123"
         cls.test_store = Store()
+        cls.test_store.provision_account("op-02", "operator", "Operator 02", "test-op-pass-123")
+        cls.test_store.provision_account("resp-sim-07", "responder", "SIM-07", "test-sim07-pass-123")
+        cls.test_store.provision_account("resp-sim-03", "responder", "SIM-03", "test-sim03-pass-123")
+        cls.test_store.provision_account("fac-city", "facility", "City Hospital ED (simulated)", "test-faccity-pass-123")
+        cls.test_store.provision_account("fac-north", "facility", "North Trauma Centre (simulated)", "test-facnorth-pass-123")
         server.store = cls.test_store
         server.limiter.reset()
         server.sessions.reset()
@@ -207,8 +208,6 @@ class RemediationHttpTests(unittest.TestCase):
         cls.httpd.server_close()
         cls.test_store.close()
         server.store = cls._orig_store
-        server.PASSCODES.clear()
-        server.PASSCODES.update(cls._orig_pass)
         server.limiter.reset()
         server.sessions.reset()
         server.idempotency.reset()

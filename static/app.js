@@ -127,8 +127,11 @@ function renderAuthPanels() {
     if (isAuthed) {
       panel.innerHTML = `
         <div class="auth-card signed-in">
-          <div>Signed in as <b>${esc(SESSION.actor)}</b> <span class="bar-meta">(${esc(SESSION.role)})</span></div>
-          <button type="button" class="small" data-auth-logout="1">Sign out</button>
+          <div>Signed in as <b>${esc(SESSION.actor)}</b> <span class="bar-meta">(${esc(SESSION.role)} · ${esc(SESSION.account_id || "")})</span></div>
+          <div class="row2" style="width:auto">
+            <button type="button" class="small" data-auth-logout="1">Sign out</button>
+            <button type="button" class="small" data-auth-logout-all="1">Sign out all</button>
+          </div>
         </div>`;
     } else {
       const opts = actorsForRole(needRole).map((a) => `<option value="${esc(a)}">${esc(a)}</option>`).join("");
@@ -139,11 +142,11 @@ function renderAuthPanels() {
             <select name="actor">${opts}</select>
           </div>
           <div class="auth-field">
-            <label>Server passcode</label>
-            <input name="passcode" type="password" autocomplete="current-password" placeholder="Enter ${esc(needRole)} passcode" required>
+            <label>Account passcode</label>
+            <input name="passcode" type="password" autocomplete="current-password" placeholder="Enter unique passcode" required>
           </div>
           <button type="submit" class="green">Sign in</button>
-          <p class="auth-hint">Passcodes are printed in the server console at startup (or set via <code>RESQNET_${esc(needRole.toUpperCase())}_PASS</code>). No tokens are embedded in frontend code.</p>
+          <p class="auth-hint">Each account has its own unique passcode printed at server startup (or configured via <code>RESQNET_PASS_*</code>). Shared role passcodes are disabled.</p>
         </form>`;
     }
   });
@@ -164,7 +167,7 @@ document.addEventListener("submit", async (e) => {
   const btn = form.querySelector("button[type='submit']");
   btn.disabled = true;
   try {
-    SESSION = await api("/api/auth/login", { body: { role, actor, passcode } });
+    SESSION = await api("/api/auth/login", { body: { actor, passcode } });
     toast(`Signed in as ${SESSION.actor}`);
     Object.keys(lastSig).forEach((k) => { lastSig[k] = ""; });
     renderAuthPanels();
@@ -177,11 +180,12 @@ document.addEventListener("submit", async (e) => {
 });
 
 document.addEventListener("click", async (e) => {
-  const btn = e.target.closest("button[data-auth-logout]");
+  const btn = e.target.closest("button[data-auth-logout], button[data-auth-logout-all]");
   if (!btn) return;
+  const logoutAll = btn.hasAttribute("data-auth-logout-all");
   btn.disabled = true;
   try {
-    await api("/api/auth/logout", { body: {} });
+    await api(logoutAll ? "/api/auth/logout-all" : "/api/auth/logout", { body: {} });
   } catch {
     // Clear local view state even if session already expired
   }
@@ -190,7 +194,7 @@ document.addEventListener("click", async (e) => {
   selectedVersion = null;
   Object.keys(lastSig).forEach((k) => { lastSig[k] = ""; });
   renderAuthPanels();
-  toast("Signed out");
+  toast(logoutAll ? "Signed out from all sessions" : "Signed out");
 });
 
 // ---------------- modal helper (replaces native prompt)
@@ -309,6 +313,13 @@ $("#gps").addEventListener("click", () => {
 f.addEventListener("submit", async (e) => {
   e.preventDefault();
   const d = Object.fromEntries(new FormData(f));
+  d.lat = Number(d.lat);
+  d.lon = Number(d.lon);
+  if (d.accuracy_m === "" || d.accuracy_m === undefined) {
+    delete d.accuracy_m;
+  } else {
+    d.accuracy_m = Number(d.accuracy_m);
+  }
   d.media_consent = f.media_consent.checked;
   submitBtn.disabled = true;
   submitBtn.textContent = "SUBMITTING…";
@@ -327,7 +338,17 @@ f.addEventListener("submit", async (e) => {
 async function refreshWitness(silent = false) {
   if (!witness) return;
   try {
-    const v = await api(`/api/reports/${encodeURIComponent(witness.id)}?token=${encodeURIComponent(witness.token)}`);
+    const r = await fetch(`/api/reports/${encodeURIComponent(witness.id)}/status`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Witness-Token": witness.token,
+      },
+      body: "{}",
+    });
+    const v = await r.json();
+    if (!r.ok) throw new Error(v.error || `Request failed (HTTP ${r.status})`);
     const sig = JSON.stringify(v);
     if (sig === lastSig.witness) return;
     lastSig.witness = sig;
@@ -403,8 +424,8 @@ $("#caseDetail").addEventListener("click", (e) => {
   const ver = btn.dataset.version || selectedVersion;
   if (action === "send_task") {
     const responder = $("#resPick")?.value || pickedResponder;
-    if (btn.dataset.state === "STALLED") {
-      return ask(id, "send_task", "Reason for re-sending stalled task?", { responder }, ver, "Re-send stalled task");
+    if (btn.dataset.state === "STALLED" || btn.dataset.state === "DECLINED" || btn.dataset.hasResponder === "1") {
+      return ask(id, "send_task", "Reason for reassigning / re-sending task?", { responder }, ver, "Reassign responder task");
     }
     return act(id, "send_task", { responder }, ver);
   }
@@ -518,7 +539,7 @@ async function refreshOperator(force = false) {
     <div class="detail-head"><h2>${esc(c.id)}</h2>${pill(s)}</div>
     ${buildStepper(s)}
     <div class="ownr">Owner: <b>${c.owner === "operator" ? "Operator 02" : esc(c.owner)}</b>${c.escalated ? " · escalated to approved fallback" : ""} <span class="bar-meta">· v${esc(c.version)}</span></div>
-    ${EXC.includes(s) ? `<div class="alert">Exception: ${esc(LABEL[s])}. Escalate with a reason before re-sending a STALLED task, or cancel with a reason.</div>` : ""}
+    ${EXC.includes(s) ? `<div class="alert">Exception: ${esc(LABEL[s])}. Escalate with a reason before re-sending a STALLED or DECLINED task, or cancel with a reason.</div>` : ""}
     ${c.possible_duplicates.length && ["RECEIVED", "UNDER_REVIEW"].includes(s) ? `<div class="alert">Possible duplicate of ${esc(c.possible_duplicates.join(", "))}. A human decides before merging.</div>` : ""}
     ${kv("Location", `${c.lat.toFixed(4)}, ${c.lon.toFixed(4)} (±${esc(c.accuracy_m)} m)`)}
     ${kv("Landmark", esc(c.landmark || "—"))}
@@ -529,14 +550,14 @@ async function refreshOperator(force = false) {
     ${kv("Facility", esc(c.facility || "—"))}
     <div class="group"><h4>Review</h4><div class="steps">
       <button type="button" data-case-id="${esc(c.id)}" data-version="${esc(c.version)}" data-action="start_review" ${s !== "RECEIVED" ? "disabled" : ""}>Start review</button>
-      <button type="button" data-case-id="${esc(c.id)}" data-version="${esc(c.version)}" data-action="verify_callback" class="${c.callback_verified ? "checked" : ""}">${done(c.callback_verified)}Callback verified</button>
-      <button type="button" data-case-id="${esc(c.id)}" data-version="${esc(c.version)}" data-action="confirm_location" class="${c.location_confirmed ? "checked" : ""}">${done(c.location_confirmed)}Location confirmed</button>
-      <button type="button" data-case-id="${esc(c.id)}" data-version="${esc(c.version)}" data-action="check_duplicates" class="${c.duplicates_checked ? "checked" : ""}">${done(c.duplicates_checked)}Duplicate check</button>
+      <button type="button" data-case-id="${esc(c.id)}" data-version="${esc(c.version)}" data-action="verify_callback" class="${c.callback_verified ? "checked" : ""}" ${s !== "UNDER_REVIEW" ? "disabled" : ""}>${done(c.callback_verified)}Callback verified</button>
+      <button type="button" data-case-id="${esc(c.id)}" data-version="${esc(c.version)}" data-action="confirm_location" class="${c.location_confirmed ? "checked" : ""}" ${s !== "UNDER_REVIEW" ? "disabled" : ""}>${done(c.location_confirmed)}Location confirmed</button>
+      <button type="button" data-case-id="${esc(c.id)}" data-version="${esc(c.version)}" data-action="check_duplicates" class="${c.duplicates_checked ? "checked" : ""}" ${s !== "UNDER_REVIEW" ? "disabled" : ""}>${done(c.duplicates_checked)}Duplicate check</button>
       <button type="button" data-case-id="${esc(c.id)}" data-version="${esc(c.version)}" data-action="approve" class="green" ${s !== "UNDER_REVIEW" ? "disabled" : ""}>Approve</button>
     </div></div>
     <div class="group"><h4>Coordinate</h4><div class="steps">
       <select id="resPick" style="width:auto">${resOpts}</select>
-      <button type="button" data-case-id="${esc(c.id)}" data-version="${esc(c.version)}" data-state="${esc(s)}" data-action="send_task" class="green" ${!["COORDINATING", "DECLINED", "STALLED", "UNREACHABLE"].includes(s) ? "disabled" : ""}>Send responder task</button>
+      <button type="button" data-case-id="${esc(c.id)}" data-version="${esc(c.version)}" data-state="${esc(s)}" data-has-responder="${c.responder ? "1" : "0"}" data-action="send_task" class="green" ${!["COORDINATING", "DECLINED", "STALLED", "UNREACHABLE"].includes(s) ? "disabled" : ""}>Send responder task</button>
       <select id="facPick" style="width:auto">${facOpts}</select>
       <button type="button" data-case-id="${esc(c.id)}" data-version="${esc(c.version)}" data-action="send_summary" ${!["EN_ROUTE", "ARRIVED"].includes(s) ? "disabled" : ""}>Send facility summary</button>
     </div></div>
@@ -559,8 +580,9 @@ async function refreshOperator(force = false) {
 // ---------------- responder
 async function refreshResponder(force = false) {
   if (!SESSION || SESSION.role !== "responder") return;
-  const tasks = await api("/api/tasks");
-  const sig = JSON.stringify({ actor: SESSION.actor, tasks });
+  const page = await api(`/api/tasks?limit=${PAGE_SIZE}&offset=0&sort=created_desc`);
+  const tasks = page.items || [];
+  const sig = JSON.stringify({ actor: SESSION.actor, page });
   if (!force && sig === lastSig.responder) return;
   lastSig.responder = sig;
 
@@ -587,8 +609,9 @@ async function refreshResponder(force = false) {
 // ---------------- facility
 async function refreshFacility(force = false) {
   if (!SESSION || SESSION.role !== "facility") return;
-  const hs = await api("/api/handoffs");
-  const sig = JSON.stringify({ actor: SESSION.actor, hs });
+  const page = await api(`/api/handoffs?limit=${PAGE_SIZE}&offset=0&sort=created_desc`);
+  const hs = page.items || [];
+  const sig = JSON.stringify({ actor: SESSION.actor, page });
   if (!force && sig === lastSig.facility) return;
   lastSig.facility = sig;
 

@@ -5,6 +5,7 @@ Fast timers for a live demo:  RESQNET_FAST=1 python3 server.py
 """
 from collections import deque
 from http.cookies import SimpleCookie
+import hashlib
 import json
 import os
 import re
@@ -17,7 +18,7 @@ from urllib.parse import urlparse, parse_qs
 
 from resqnet.core import (
     Store, RuleError, RateLimitError, ConflictError, NotFoundError,
-    MAX_PAGE_SIZE, DEFAULT_PAGE_SIZE, INCIDENT_TYPES,
+    MAX_PAGE_SIZE, DEFAULT_PAGE_SIZE, INCIDENT_TYPES, request_fingerprint,
 )
 
 ROOT = Path(__file__).parent
@@ -28,7 +29,7 @@ DB_PATH = os.environ.get("RESQNET_DB", ":memory:")
 
 RESPONDERS = ["SIM-07", "SIM-03"]
 FACILITIES = ["City Hospital ED (simulated)", "North Trauma Centre (simulated)"]
-OPERATORS = ["Operator 02"]
+OPERATORS = ["Operator 01", "Operator 02"]
 
 ROLE_ACTORS = {
     "operator": OPERATORS,
@@ -36,28 +37,49 @@ ROLE_ACTORS = {
     "facility": FACILITIES,
 }
 
-# Server-side passcodes: read from environment, or generate ephemeral CSPRNG passcodes at startup.
-# Never hardcode production secrets or embed tokens in frontend JavaScript.
-def _load_passcodes():
-    codes = {
-        "operator": os.environ.get("RESQNET_OPERATOR_PASS", "").strip(),
-        "responder": os.environ.get("RESQNET_RESPONDER_PASS", "").strip(),
-        "facility": os.environ.get("RESQNET_FACILITY_PASS", "").strip(),
-    }
-    generated = False
-    for role, val in codes.items():
-        if not val:
-            codes[role] = secrets.token_urlsafe(12)
-            generated = True
-    return codes, generated
+# Individual account directory: each account has a unique identity and its own credential.
+# No shared role passcodes or hardcoded default passwords are used anywhere.
+ACCOUNT_SPECS = [
+    ("op-01", "operator", "Operator 01", "RESQNET_PASS_OP_01"),
+    ("op-02", "operator", "Operator 02", "RESQNET_PASS_OP_02"),
+    ("resp-sim-07", "responder", "SIM-07", "RESQNET_PASS_SIM_07"),
+    ("resp-sim-03", "responder", "SIM-03", "RESQNET_PASS_SIM_03"),
+    ("fac-city", "facility", "City Hospital ED (simulated)", "RESQNET_PASS_FAC_CITY"),
+    ("fac-north", "facility", "North Trauma Centre (simulated)", "RESQNET_PASS_FAC_NORTH"),
+]
+ACTOR_TO_ACCOUNT_ID = {actor: aid for aid, _, actor, _ in ACCOUNT_SPECS}
+IS_PRODUCTION = os.environ.get("RESQNET_ENV", "development").strip().lower() == "production"
 
-
-PASSCODES, _GENERATED_PASSCODES = _load_passcodes()
 SESSION_COOKIE = "resqnet_session"
 SESSION_TTL_S = int(os.environ.get("RESQNET_SESSION_TTL_S", "3600"))
 COOKIE_SECURE = os.environ.get("RESQNET_COOKIE_SECURE", "").strip() == "1"
 
 store = Store(DB_PATH, timeouts=TIMEOUTS)
+
+
+def provision_default_accounts(target_store=None, production=None):
+    """Provision individual accounts from env vars.
+
+    In production mode (RESQNET_ENV=production), NO default or ephemeral accounts are
+    auto-created when env credentials are absent.
+    """
+    st = target_store or store
+    is_prod = IS_PRODUCTION if production is None else bool(production)
+    generated = []
+    for account_id, role, actor, env_var in ACCOUNT_SPECS:
+        env_pw = os.environ.get(env_var, "").strip()
+        if env_pw:
+            st.provision_account(account_id, role, actor, env_pw, overwrite_password=False)
+        elif not is_prod:
+            existing = st.get_account(account_id)
+            if existing is None:
+                pw = secrets.token_urlsafe(14)
+                st.provision_account(account_id, role, actor, pw, overwrite_password=False)
+                generated.append((actor, role, env_var, pw))
+    return generated
+
+
+_GENERATED_ACCOUNT_PASSWORDS = provision_default_accounts(store)
 TYPES = {
     ".html": "text/html; charset=utf-8",
     ".js": "application/javascript; charset=utf-8",
@@ -77,9 +99,11 @@ MAX_BODY_BYTES = 10_000
 MAX_JSON_DEPTH = 16
 IDEMPOTENCY_TTL_S = 300
 ALLOWED_REPORT_FIELDS = {"lat", "lon", "accuracy_m", "callback", "incident_type", "landmark", "context", "media_consent"}
-ALLOWED_ACTION_FIELDS = {"action", "reason", "responder", "facility", "landmark", "target", "expected_version"}
+ALLOWED_ACTION_FIELDS = {"action", "reason", "responder", "facility", "landmark", "target", "expected_version", "summary_id"}
 ALLOWED_LOGIN_FIELDS = {"role", "actor", "passcode"}
+ALLOWED_CHANGE_PASSWORD_FIELDS = {"current_password", "new_password"}
 REQ_ID_RE = re.compile(r"^[A-Za-z0-9\-_]{1,64}$")
+IDEM_KEY_RE = re.compile(r"^[A-Za-z0-9\-_.:]{1,128}$")
 
 
 class AuthError(PermissionError):
@@ -132,12 +156,21 @@ class SessionStore:
         self._sessions = {}
         self._lock = threading.Lock()
 
-    def issue(self, role, actor, ttl_s=None):
+    def issue(self, role, actor, ttl_s=None, account_id=None):
         now = self.clock()
         token = secrets.token_urlsafe(32)
         csrf_token = secrets.token_urlsafe(24)
         exp = now + (self.ttl_s if ttl_s is None else ttl_s)
-        rec = {"token": token, "role": role, "actor": actor, "csrf": csrf_token, "created_at": now, "expires_at": exp}
+        aid = account_id or ACTOR_TO_ACCOUNT_ID.get(actor) or f"{role}:{actor}"
+        rec = {
+            "token": token,
+            "account_id": aid,
+            "role": role,
+            "actor": actor,
+            "csrf": csrf_token,
+            "created_at": now,
+            "expires_at": exp,
+        }
         with self._lock:
             self._prune(now)
             self._sessions[token] = rec
@@ -167,6 +200,18 @@ class SessionStore:
                 if secrets.compare_digest(token, k):
                     self._sessions.pop(k, None)
 
+    def revoke_account(self, account_id):
+        """Revoke all active sessions belonging to a specific account."""
+        if not account_id:
+            return 0
+        removed = 0
+        with self._lock:
+            for k, rec in list(self._sessions.items()):
+                if rec.get("account_id") == account_id:
+                    self._sessions.pop(k, None)
+                    removed += 1
+        return removed
+
     def reset(self):
         with self._lock:
             self._sessions.clear()
@@ -178,39 +223,10 @@ class SessionStore:
 
 
 class IdempotencyCache:
-    """Thread-safe TTL cache for POST Idempotency-Key replay protection."""
-
-    def __init__(self, clock=time.time, ttl_s=IDEMPOTENCY_TTL_S):
-        self.clock = clock
-        self.ttl_s = ttl_s
-        self._entries = {}
-        self._lock = threading.Lock()
-
-    def get(self, scope, key):
-        now = self.clock()
-        with self._lock:
-            self._prune(now)
-            ent = self._entries.get((scope, key))
-            if ent is None:
-                return None
-            return ent[1]
-
-    def set(self, scope, key, status, obj):
-        now = self.clock()
-        with self._lock:
-            self._prune(now)
-            if len(self._entries) > 5000:
-                self._entries.clear()
-            self._entries[(scope, key)] = (now + self.ttl_s, (status, obj))
+    """Thin adapter delegating idempotency storage to the transactional SQLite store."""
 
     def reset(self):
-        with self._lock:
-            self._entries.clear()
-
-    def _prune(self, now):
-        dead = [k for k, (exp, _) in self._entries.items() if exp <= now]
-        for k in dead:
-            self._entries.pop(k, None)
+        store.reset_idempotency()
 
 
 limiter = RateLimiter()
@@ -218,9 +234,9 @@ sessions = SessionStore()
 idempotency = IdempotencyCache()
 
 
-def issue_session(role, actor, ttl_s=None):
+def issue_session(role, actor, ttl_s=None, account_id=None):
     """Helper to mint a valid server-side session (used by login and tests)."""
-    return sessions.issue(role, actor, ttl_s=ttl_s)
+    return sessions.issue(role, actor, ttl_s=ttl_s, account_id=account_id)
 
 
 def _check_json_depth(obj, depth=0):
@@ -269,6 +285,27 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Permissions-Policy", "geolocation=(self), microphone=(), camera=()")
         self.send_header("Content-Security-Policy", CSP)
         self.send_header("X-Request-Id", self._req_id())
+        if COOKIE_SECURE:
+            self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+
+    def send_error(self, code, message=None, explain=None):
+        """Override default HTML error page so all parser/method errors emit JSON + CSP headers."""
+        msg = message or "Request error"
+        body = json.dumps({"error": msg}, allow_nan=False).encode("utf-8")
+        self.send_response(code)
+        self._security_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if code in (405, 501):
+            self.send_header("Allow", "GET, HEAD, POST, OPTIONS")
+        self.end_headers()
+        if getattr(self, "command", "") != "HEAD":
+            self.wfile.write(body)
+
+    def _write_body(self, data):
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(data)
 
     def _json(self, code, obj, extra_headers=None):
         body = json.dumps(obj, default=str, allow_nan=False).encode("utf-8")
@@ -281,7 +318,7 @@ class Handler(BaseHTTPRequestHandler):
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        self._write_body(body)
 
     def _client_ip(self):
         # Never trust arbitrary client-supplied X-Forwarded-For headers.
@@ -294,6 +331,9 @@ class Handler(BaseHTTPRequestHandler):
         host = (self.headers.get("Host") or "").strip().lower()
         parsed = urlparse(origin)
         if parsed.scheme not in ("http", "https") or parsed.netloc.lower() != host:
+            cl = self.headers.get("Content-Length")
+            if cl and cl.isdigit() and int(cl) <= MAX_BODY_BYTES:
+                self.rfile.read(int(cl))
             raise PermissionError("Cross-origin state-changing requests are not allowed")
 
     def _extract_token(self):
@@ -355,9 +395,20 @@ class Handler(BaseHTTPRequestHandler):
             raise PayloadTooLargeError("Request too large")
         if n == 0:
             return {}
-        ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-        if ct and ct != "application/json":
+        ct_raw = (self.headers.get("Content-Type") or "").strip()
+        ct_parts = [x.strip().lower() for x in ct_raw.split(";") if x.strip()]
+        ct = ct_parts[0] if ct_parts else ""
+        if ct != "application/json":
+            if n <= MAX_BODY_BYTES:
+                self.rfile.read(n)
             raise UnsupportedMediaTypeError("Content-Type must be application/json")
+        for param in ct_parts[1:]:
+            if param.startswith("charset="):
+                cs = param.split("=", 1)[1].strip().strip('"')
+                if cs != "utf-8":
+                    if n <= MAX_BODY_BYTES:
+                        self.rfile.read(n)
+                    raise UnsupportedMediaTypeError("Only UTF-8 charset is supported")
         raw = self.rfile.read(n)
         if len(raw) != n:
             raise RuleError("Incomplete request body")
@@ -402,19 +453,37 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------------------------------------------------------- methods
     def do_GET(self):
+        self._head_only = False
+        self._handle(self._get)
+
+    def do_HEAD(self):
+        self._head_only = True
         self._handle(self._get)
 
     def do_POST(self):
+        self._head_only = False
         self._handle(self._post)
 
+    def do_OPTIONS(self):
+        self._head_only = True
+        self.send_response(204)
+        self._security_headers()
+        self.send_header("Allow", "GET, HEAD, POST, OPTIONS")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_TRACE(self):
+        self._json(405, {"error": "Method not allowed"}, {"Allow": "GET, HEAD, POST, OPTIONS"})
+
     def do_PUT(self):
-        self._json(405, {"error": "Method not allowed"})
+        self._json(405, {"error": "Method not allowed"}, {"Allow": "GET, HEAD, POST, OPTIONS"})
 
     def do_DELETE(self):
-        self._json(405, {"error": "Method not allowed"})
+        self._json(405, {"error": "Method not allowed"}, {"Allow": "GET, HEAD, POST, OPTIONS"})
 
     def do_PATCH(self):
-        self._json(405, {"error": "Method not allowed"})
+        self._json(405, {"error": "Method not allowed"}, {"Allow": "GET, HEAD, POST, OPTIONS"})
 
     # ---------------------------------------------------------- GET
     def _get(self):
@@ -435,7 +504,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
-            return self.wfile.write(data)
+            return self._write_body(data)
 
         if p == "/api/config":
             limiter.check("config", self._client_ip(), limit=60, window_s=60)
@@ -451,6 +520,7 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/auth/session":
             sess = self._who()
             return self._json(200, {
+                "account_id": sess["account_id"],
                 "role": sess["role"],
                 "actor": sess["actor"],
                 "csrf_token": sess["csrf"],
@@ -460,7 +530,16 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/reports/(RQ-\d+)", p)
         if m:
             limiter.check("witness_view", self._client_ip(), limit=60, window_s=60)
-            return self._json(200, store.witness_view(m[1], q.get("token", [""])[0]))
+            if "token" in q:
+                raise RuleError("Witness token must not be passed in the URL; use X-Witness-Token header")
+            wtok = (self.headers.get("X-Witness-Token") or "").strip()
+            if not wtok:
+                auth = (self.headers.get("Authorization") or "").strip()
+                if auth.lower().startswith("witness "):
+                    wtok = auth[8:].strip()
+            if not wtok:
+                raise AuthError("Witness token required in X-Witness-Token header")
+            return self._json(200, store.witness_view(m[1], wtok))
 
         if p == "/api/cases":
             self._who({"operator"})
@@ -507,17 +586,46 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/tasks":
             sess = self._who({"responder"})
             limiter.check("tasks_read", self._client_ip(), limit=120, window_s=60)
-            return self._json(200, store.responder_view(sess["actor"]))
+            limit = _parse_int_param(q, "limit", DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE)
+            offset = _parse_int_param(q, "offset", 0, 0, 1_000_000)
+            sort = q.get("sort", ["created_desc"])[0]
+            state = q.get("state", [None])[0] or None
+            total = store.count_responder_cases(sess["actor"], state=state)
+            items = store.responder_view(sess["actor"], limit=limit, offset=offset, state=state, sort=sort)
+            return self._json(200, {
+                "items": items,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "has_more": (offset + len(items)) < total,
+            })
 
         if p == "/api/handoffs":
             sess = self._who({"facility"})
             limiter.check("handoffs_read", self._client_ip(), limit=120, window_s=60)
-            return self._json(200, store.facility_view(sess["actor"]))
+            limit = _parse_int_param(q, "limit", DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE)
+            offset = _parse_int_param(q, "offset", 0, 0, 1_000_000)
+            sort = q.get("sort", ["created_desc"])[0]
+            state = q.get("state", [None])[0] or None
+            total = store.count_facility_cases(sess["actor"], state=state)
+            items = store.facility_view(sess["actor"], limit=limit, offset=offset, state=state, sort=sort)
+            return self._json(200, {
+                "items": items,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "has_more": (offset + len(items)) < total,
+            })
 
         if p == "/api/metrics":
             self._who({"operator"})
             limiter.check("metrics_read", self._client_ip(), limit=60, window_s=60)
-            return self._json(200, store.metrics())
+            since_hours = q.get("since_hours", [None])[0]
+            since_ts = None
+            if since_hours is not None and since_hours != "":
+                hrs = _parse_int_param(q, "since_hours", 24, 1, 8760)
+                since_ts = store.clock() - (hrs * 3600)
+            return self._json(200, store.metrics(since_ts=since_ts))
 
         if p == "/api/audit":
             self._who({"operator"})
@@ -548,7 +656,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            return self.wfile.write(payload)
+            return self._write_body(payload)
 
         self._json(404, {"error": "not found"})
 
@@ -563,23 +671,27 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/auth/login":
             limiter.check("auth_login", ip, limit=15, window_s=60)
             self._reject_unexpected(b, ALLOWED_LOGIN_FIELDS, "/api/auth/login")
-            role = str(b.get("role") or "").strip().lower()
+            claimed_role = str(b.get("role") or "").strip().lower()
             actor = str(b.get("actor") or "").strip()
             passcode = str(b.get("passcode") or "")
-            if role not in ROLE_ACTORS:
-                raise AuthError("Invalid role or passcode")
-            if actor not in ROLE_ACTORS[role]:
-                raise AuthError("Invalid role or passcode")
-            expected = PASSCODES.get(role, "")
-            if not expected or not secrets.compare_digest(passcode, expected):
-                raise AuthError("Invalid role or passcode")
-            sess = sessions.issue(role, actor)
+            acct = store.authenticate_account(actor, passcode)
+            if acct is None:
+                raise AuthError("Invalid credentials")
+            if claimed_role and claimed_role != acct["role"]:
+                raise AuthError("Invalid credentials")
+            sess = sessions.issue(acct["role"], acct["actor"], account_id=acct["account_id"])
             cookie = f"{SESSION_COOKIE}={sess['token']}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_S}"
             if COOKIE_SECURE:
                 cookie += "; Secure"
             return self._json(
                 200,
-                {"role": sess["role"], "actor": sess["actor"], "csrf_token": sess["csrf"], "expires_at": sess["expires_at"]},
+                {
+                    "account_id": sess["account_id"],
+                    "role": sess["role"],
+                    "actor": sess["actor"],
+                    "csrf_token": sess["csrf"],
+                    "expires_at": sess["expires_at"],
+                },
                 extra_headers={"Set-Cookie": cookie},
             )
 
@@ -597,47 +709,121 @@ class Handler(BaseHTTPRequestHandler):
                 cookie += "; Secure"
             return self._json(200, {"ok": True}, extra_headers={"Set-Cookie": cookie})
 
+        if p == "/api/auth/logout-all":
+            sess = self._who(require_csrf=True)
+            revoked = sessions.revoke_account(sess["account_id"])
+            cookie = f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+            if COOKIE_SECURE:
+                cookie += "; Secure"
+            return self._json(200, {"ok": True, "revoked": revoked}, extra_headers={"Set-Cookie": cookie})
+
+        if p == "/api/auth/change-password":
+            sess = self._who(require_csrf=True)
+            limiter.check("auth_change_pw", ip, limit=10, window_s=60)
+            self._reject_unexpected(b, ALLOWED_CHANGE_PASSWORD_FIELDS, "/api/auth/change-password")
+            store.change_password(
+                sess["account_id"],
+                str(b.get("current_password") or ""),
+                str(b.get("new_password") or ""),
+            )
+            sessions.revoke_account(sess["account_id"])
+            new_sess = sessions.issue(sess["role"], sess["actor"], account_id=sess["account_id"])
+            cookie = f"{SESSION_COOKIE}={new_sess['token']}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_S}"
+            if COOKIE_SECURE:
+                cookie += "; Secure"
+            return self._json(
+                200,
+                {
+                    "ok": True,
+                    "account_id": new_sess["account_id"],
+                    "role": new_sess["role"],
+                    "actor": new_sess["actor"],
+                    "csrf_token": new_sess["csrf"],
+                    "expires_at": new_sess["expires_at"],
+                },
+                extra_headers={"Set-Cookie": cookie},
+            )
+
+        m = re.fullmatch(r"/api/reports/(RQ-\d+)/status", p)
+        if m:
+            limiter.check("witness_view", self._client_ip(), limit=60, window_s=60)
+            wtok = (self.headers.get("X-Witness-Token") or "").strip()
+            if not wtok:
+                auth = (self.headers.get("Authorization") or "").strip()
+                if auth.lower().startswith("witness "):
+                    wtok = auth[8:].strip()
+            if not wtok:
+                raise AuthError("Witness token required in X-Witness-Token header")
+            return self._json(200, store.witness_view(m[1], wtok))
+
         if p == "/api/reports":
             limiter.check("submit_report", ip, limit=30, window_s=60)
             self._reject_unexpected(b, ALLOWED_REPORT_FIELDS, "/api/reports")
             if idem_key:
-                cached = idempotency.get("submit_report", idem_key)
-                if cached is not None:
-                    return self._json(cached[0], cached[1])
+                if not IDEM_KEY_RE.match(idem_key):
+                    raise RuleError("Invalid Idempotency-Key format")
+                owner_id = "anon:" + hashlib.sha256(f"ip:{ip}".encode("utf-8")).hexdigest()[:24]
+                fp = request_fingerprint({"op": "submit_report", "body": b})
+                mode, cached = store.reserve_idempotency("submit_report", owner_id, idem_key, fp, ttl_s=IDEMPOTENCY_TTL_S)
+                if mode == "replay":
+                    # Never re-expose witness_token on replay
+                    return self._json(cached[0], {**cached[1], "replayed": True})
+                try:
+                    cid, token = store.submit_report(
+                        b.get("lat"), b.get("lon"), b.get("accuracy_m"), b.get("callback"),
+                        b.get("incident_type"), b.get("landmark", ""), b.get("context", ""),
+                        b.get("media_consent", False), correlation_id=self._req_id(),
+                    )
+                except Exception:
+                    store.abort_idempotency("submit_report", owner_id, idem_key)
+                    raise
+                store.complete_idempotency("submit_report", owner_id, idem_key, 201, {"id": cid})
+                return self._json(201, {"id": cid, "token": token})
             cid, token = store.submit_report(
                 b.get("lat"), b.get("lon"), b.get("accuracy_m"), b.get("callback"),
                 b.get("incident_type"), b.get("landmark", ""), b.get("context", ""),
                 b.get("media_consent", False), correlation_id=self._req_id(),
             )
-            res = {"id": cid, "token": token}
-            if idem_key:
-                idempotency.set("submit_report", idem_key, 201, res)
-            return self._json(201, res)
+            return self._json(201, {"id": cid, "token": token})
 
         m = re.fullmatch(r"/api/cases/(RQ-\d+)/actions", p)
         if m:
             sess = self._who({"operator", "responder", "facility"}, require_csrf=True)
             limiter.check("case_action", ip, limit=60, window_s=60)
             self._reject_unexpected(b, ALLOWED_ACTION_FIELDS, "/api/cases/<id>/actions")
+            action_scope = f"action:{m[1]}"
+            owner_id = sess["account_id"]
+            fp = request_fingerprint({"op": action_scope, "case_id": m[1], "body": b})
             if idem_key:
-                cached = idempotency.get(f"action:{sess['actor']}:{m[1]}", idem_key)
-                if cached is not None:
-                    return self._json(cached[0], cached[1])
+                if not IDEM_KEY_RE.match(idem_key):
+                    raise RuleError("Invalid Idempotency-Key format")
+                mode, cached = store.reserve_idempotency(action_scope, owner_id, idem_key, fp, ttl_s=IDEMPOTENCY_TTL_S)
+                if mode == "replay":
+                    return self._json(cached[0], {**cached[1], "replayed": True})
             action = str(b.pop("action", "") or "")
             reason = str(b.pop("reason", "") or "")
             expected_version = b.pop("expected_version", None)
-            extra = {k: str(v) for k, v in b.items() if k in ("responder", "facility", "landmark", "target") and v is not None}
+            extra = {k: str(v) for k, v in b.items() if k in ("responder", "facility", "landmark", "target", "summary_id") and v is not None}
             if extra.get("responder") and extra["responder"] not in RESPONDERS:
+                if idem_key:
+                    store.abort_idempotency(action_scope, owner_id, idem_key)
                 raise RuleError("Unknown responder")
             if extra.get("facility") and extra["facility"] not in FACILITIES:
+                if idem_key:
+                    store.abort_idempotency(action_scope, owner_id, idem_key)
                 raise RuleError("Unknown facility")
-            c = store.act(
-                m[1], sess["role"], sess["actor"], action, reason,
-                expected_version=expected_version, correlation_id=self._req_id(), **extra,
-            )
+            try:
+                c = store.act(
+                    m[1], sess["role"], sess["actor"], action, reason,
+                    expected_version=expected_version, correlation_id=self._req_id(), **extra,
+                )
+            except Exception:
+                if idem_key:
+                    store.abort_idempotency(action_scope, owner_id, idem_key)
+                raise
             c.pop("witness_token", None)
             if idem_key:
-                idempotency.set(f"action:{sess['actor']}:{m[1]}", idem_key, 200, c)
+                store.complete_idempotency(action_scope, owner_id, idem_key, 200, c)
             return self._json(200, c)
 
         if p == "/api/demo/seed":
@@ -672,10 +858,10 @@ if __name__ == "__main__":
     threading.Thread(target=timer_loop, args=(stop_event,), daemon=True).start()
     httpd = ThreadingHTTPServer((host, port), Handler)
     print(f"RESQNET PoC running on http://{host}:{port}  (synthetic data only, no real dispatch)")
-    if _GENERATED_PASSCODES:
-        print("Ephemeral session passcodes (set RESQNET_*_PASS env vars to override):")
-        for r, code in PASSCODES.items():
-            print(f"  {r}: {code}")
+    if _GENERATED_ACCOUNT_PASSWORDS:
+        print("Individual ephemeral account passcodes (override with RESQNET_PASS_* env vars):")
+        for actor, role, env_var, pw in _GENERATED_ACCOUNT_PASSWORDS:
+            print(f"  [{role}] {actor} ({env_var}): {pw}")
     if FAST:
         print("Fast timers on:", store.timeouts)
     try:

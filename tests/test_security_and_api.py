@@ -151,7 +151,7 @@ class HttpApiSecurityTests(unittest.TestCase):
             self.assertEqual(status, 405)
 
     def test_malformed_and_oversized_bodies(self):
-        status, _, _ = self._req("POST", "/api/reports", body="{not json")
+        status, _, _ = self._req("POST", "/api/reports", body="{not json", headers={"Content-Type": "application/json"})
         self.assertEqual(status, 400)
         status, _, _ = self._req("POST", "/api/reports", body=[1, 2, 3])
         self.assertEqual(status, 400)
@@ -171,10 +171,13 @@ class HttpApiSecurityTests(unittest.TestCase):
         rep = json.loads(data)
         cid, tok = rep["id"], rep["token"]
 
-        # Witness view
-        status, _, _ = self._req("GET", f"/api/reports/{cid}?token=bad")
+        # Witness token in URL query string MUST be rejected
+        status, _, _ = self._req("GET", f"/api/reports/{cid}?token={tok}")
+        self.assertEqual(status, 400)
+        # Witness view via X-Witness-Token header (bad token -> 403, valid -> 200)
+        status, _, _ = self._req("POST", f"/api/reports/{cid}/status", body={}, headers={"X-Witness-Token": "bad"})
         self.assertEqual(status, 403)
-        status, _, data = self._req("GET", f"/api/reports/{cid}?token={tok}")
+        status, _, data = self._req("POST", f"/api/reports/{cid}/status", body={}, headers={"X-Witness-Token": tok})
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(data)["state"], "RECEIVED")
 
@@ -208,7 +211,7 @@ class HttpApiSecurityTests(unittest.TestCase):
         # Facility view hides callback number
         status, _, data = self._req("GET", "/api/handoffs", headers=fac)
         self.assertEqual(status, 200)
-        hs = json.loads(data)
+        hs = json.loads(data)["items"]
         self.assertTrue(all("callback" not in h for h in hs))
 
         # Acknowledge & close

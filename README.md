@@ -1,27 +1,26 @@
 # RESQNET: Proof of Concept
 
-**Intelligent crash response & emergency care network**
-Road safety innovation, Theme 03: Emergency care that saves crash victims
+**Intelligent crash response & emergency care network**  
+Road safety innovation, Theme 03: Emergency care that saves crash victims  
 Team: Harikeerth S · Kaavy Agarwal · Harsh Aggarwal (IIT Madras Hackathon)
 
-> **Simulation only.** All data is synthetic. This prototype never contacts 112, an ambulance or a hospital.
+> **Simulation only.** All data is synthetic. This prototype never contacts 112, an ambulance or a hospital.  
 > It complements ERSS 112. It does not diagnose, triage patients or dispatch anyone by itself.
 
-RESQNET is a coordination layer for road-crash response. One structured incident record is shared by four
-authorised roles (witness, operator, responder, receiving facility). Every state change has a named owner, a
-timestamp and a reason. Exceptions go back to a human. The hand-off ends with an explicit acknowledgement from
-the receiving facility.
+RESQNET is a human-led coordination layer for road-crash response. One structured incident record is shared by four
+authorised roles (**witness**, **operator**, **responder**, **receiving facility**). Every state change has a named owner,
+a timestamp, a version check and an immutable audit entry. Exceptions return to a human operator. The hand-off ends
+with an explicit acknowledgement from the receiving facility.
 
 ---
 
-## 1. Run it (2 minutes, nothing to install)
+## 1. Quick Start (Python standard library only — nothing to install)
 
-Requires **Python 3.9 or newer** (tested on 3.9, 3.11, 3.12 and 3.13). It uses only the Python standard library:
-no pip, no database server, no internet.
+Requires **Python 3.9 or newer**. Uses only the Python standard library: no `pip`, no external database server, no CDN.
 
 ### Windows one-click launch
 
-Double-click **`start.bat`** (or run it from a terminal). It detects Python 3.9+, starts the server on `http://localhost:8000`, and opens your browser automatically.
+Double-click **`start.bat`** (or run it from a terminal). It detects Python 3.9+, starts the server on `http://127.0.0.1:8000`, and opens your browser automatically.
 
 For fast demo timers (`accept: 20 s`, `stale: 45 s`, `ack: 30 s`):
 
@@ -36,138 +35,131 @@ cd resqnet-poc
 python3 server.py        # on Windows: py server.py or python server.py
 ```
 
-Open **http://localhost:8000** in a browser.
+By default the server binds to **`127.0.0.1:8000`**. On startup, if per-account password env vars are unset, it generates **unique ephemeral CSPRNG passcodes** for each account and prints them once to stdout.
 
-For a live demo with short timers (stall after 20 s instead of 3 min):
+### Environment variables
 
-```bash
-RESQNET_FAST=1 python3 server.py                       # macOS / Linux
-$env:RESQNET_FAST="1"; python server.py                # Windows PowerShell
-set RESQNET_FAST=1&& python server.py                  # Windows Command Prompt
-```
+| Variable | Default | Purpose |
+|---|---|---|
+| `HOST` | `127.0.0.1` | Interface to bind (keep behind a TLS reverse proxy if non-local) |
+| `PORT` | `8000` | HTTP port |
+| `RESQNET_DB` | `:memory:` | SQLite file path (enables WAL mode when file-backed) |
+| `RESQNET_FAST` | unset | Set to `1` for fast demo timers (`accept: 20s`, `stale: 45s`, `ack: 30s`) |
+| `RESQNET_COOKIE_SECURE` | unset | Set to `1` when serving over HTTPS (adds `Secure` attribute to session cookies) |
+| `RESQNET_SESSION_TTL_S` | `3600` | Server-side session lifetime in seconds |
+| `RESQNET_PASS_OP_02` | ephemeral CSPRNG | Individual password for `Operator 02` (`op-02`) |
+| `RESQNET_PASS_SIM_07` | ephemeral CSPRNG | Individual password for `SIM-07` (`resp-sim-07`) |
+| `RESQNET_PASS_SIM_03` | ephemeral CSPRNG | Individual password for `SIM-03` (`resp-sim-03`) |
+| `RESQNET_PASS_FAC_CITY` | ephemeral CSPRNG | Individual password for `City Hospital ED (simulated)` (`fac-city`) |
+| `RESQNET_PASS_FAC_NORTH` | ephemeral CSPRNG | Individual password for `North Trauma Centre (simulated)` (`fac-north`) |
 
-On Windows, use `python` instead of `python3` in every command below.
-
-Other options: `PORT=9000` changes the port; `RESQNET_DB=resqnet.db` keeps data in a file (default: in memory).
-
-### Run the scripted simulation (no browser)
+### Scripted simulation & tests
 
 ```bash
 python3 simulate.py
-```
-
-It plays one full incident (RQ-1042) and one injected failure (RQ-1043, nobody accepts the task), then prints
-both timelines and the process metrics. It uses a simulated clock, so the output is the same every time.
-
-### Run the tests
-
-```bash
 python3 -m unittest discover -s tests -t .
 ```
 
-13 tests cover the full path, field validation, role permissions, stalled tasks, declines, overdue
-acknowledgements, duplicate merging, rate limiting and privacy of the facility view.
+Currently **73 automated tests** cover core state-machine rules, individual per-account authentication & anti-impersonation, DB-backed idempotency security, SQL-aggregated metrics & pagination, TOCTOU duplicate gating & workflow integrity, deterministic timeout races, privacy/redaction, URL-free witness tokens, HTTP hardening, and clean release packaging.
+
+### Clean release packaging
+
+```bash
+python3 build_release.py
+```
+
+Produces `dist/resqnet-release.zip` and `dist/resqnet-release.zip.sha256`, strictly excluding `.git/`, `__pycache__/`, `*.pyc`, `*.db`, `.env*`, logs, and editor caches.
 
 ---
 
-## 2. Five-minute walkthrough for a reviewer
+## 2. Authentication, Sessions & Access Control
 
-1. **Witness tab.** Click *Use demo location*, type a callback number such as `+919800000021`, keep
-   *Road crash*, press **SUBMIT REPORT**. A case ID (RQ-1042) appears with a live status. The red
-   *Call 112* button stays on top the whole time.
-2. **Operator tab.** Select RQ-1042. Click *Start review*, then *Callback verified*, *Location confirmed* and
-   *Duplicate check*. **Approve** is refused until all three checks are done. Choose `SIM-07` and press
-   *Send responder task*. The timeline on the right records every step with actor and time.
-3. **Responder tab** (signed in as SIM-07). **Accept**, then **En route**, then **Arrived**. Try signing in as
-   SIM-03: the task is not visible to them.
-4. **Operator tab.** Press *Send facility summary* (City Hospital ED).
-5. **Facility tab.** **ACKNOWLEDGE RECEIPT**. Note the facility never sees the caller's phone number.
-6. **Audit & metrics tab.** See the metrics and the full audit log; download it as JSON.
-
-**Try the failure path:** start with `RESQNET_FAST=1`, submit a second report, approve it and send the task,
-then do nothing. After 20 s the case turns **STALLED** and returns to the operator, who can *Escalate* (a
-reason is required) and re-send to another responder. Nothing is ever closed silently.
-*Load 2 demo reports* adds two reports at almost the same spot, to try the duplicate warning and *Merge duplicate*.
+- **No hardcoded frontend tokens or shared role passcodes.**
+- Every operator, responder, and facility account has a unique `account_id`, unique `actor`, and its own salted **PBKDF2-HMAC-SHA256** (`260,000` iterations) password hash in SQLite (`accounts` table).
+- `POST /api/auth/login` authenticates strictly by `actor` + `passcode`. Caller-supplied `role` cannot select or override account identity. Unknown users, wrong passwords, role mismatches, and locked accounts return the identical `401 Invalid credentials` message (anti-enumeration with dummy PBKDF2 hash).
+- **Brute-force protection:** Per-account lockout (`5` consecutive failures → `300 s` lock) plus per-IP rate limiting (`15` login attempts per `60 s`).
+- **Sessions & CSRF:** Server-side `SessionStore` issues CSPRNG session tokens stored in **`HttpOnly; SameSite=Strict`** cookies (`Secure` when `RESQNET_COOKIE_SECURE=1`). Cookie-authenticated state-changing requests require **`X-CSRF-Token`** and matching `Origin` header.
+- **Account-level revocation & rotation:** `POST /api/auth/logout` revokes the current session; `POST /api/auth/logout-all` revokes all active sessions for that `account_id`; `POST /api/auth/change-password` verifies the current password, rotates the salted hash, revokes all old sessions, and issues one fresh session.
 
 ---
 
-## 3. What the prototype demonstrates
-
-| Idea in the deck | Where it is in the code |
-|---|---|
-| Structured first report, only essential fields | `Store.submit_report` validates location, Indian mobile callback and incident type |
-| Call first, never blocked by the form | Witness screen: `tel:112` button always on top; errors tell the user to call 112 |
-| One case, one accountable owner | `cases.owner`; exceptions set the owner back to the operator |
-| Every transition has an owner | `TRANSITIONS` table: each action is allowed only for one role and from listed states |
-| Human checks before coordination | `approve` refuses until callback, location and duplicate checks are recorded |
-| No silent auto-close | `check_timeouts` moves overdue cases to `STALLED` or flags them; only an operator can close or cancel, with a reason |
-| Explicit facility acknowledgement | `acknowledge` is a facility-only action, allowed once the responder has arrived |
-| Least-privilege views | `responder_view`, `facility_view`, `witness_view` return only what each role needs |
-| Duplicate reports | `possible_duplicates` (300 m, 15 min). A human decides with `merge_into` |
-| False or malicious reports | Rate limit: 3 reports per number per 10 minutes |
-| Audit trail | `events` table: case, time, role, actor, action, from-state, to-state, reason |
-| Process metrics | `Store.metrics`: completeness, review latency, acknowledgement latency, attributed events, exceptions followed up, silently closed cases |
-
-### State machine
+## 3. Workflow, Concurrency & Safety Controls
 
 ```
 RECEIVED -> UNDER_REVIEW -> COORDINATING -> ASSIGNED -> EN_ROUTE -> ARRIVED -> ACKNOWLEDGED -> CLOSED
-                 |                ^   |          |           |
-                 v                |   v          v           v
-            UNREACHABLE ----------+ DECLINED / STALLED  (owner = operator; re-send, escalate or cancel)
+                 |                ^   |          |           |           |
+                 v                |   v          v           v           v
+            UNREACHABLE ----------+ DECLINED / STALLED   (operator cancel w/ reason)
 ```
 
-Default timers: no acceptance in 3 min -> STALLED; no responder update for 10 min -> STALLED;
-facility has not acknowledged 5 min after the summary -> flagged for operator follow-up.
+- **Pre-review check gate:** `verify_callback`, `confirm_location`, and `check_duplicates` are only accepted in `UNDER_REVIEW`.
+- **TOCTOU duplicate revalidation:** `check_duplicates` records an `acknowledged_dups` snapshot. `approve` re-runs the indexed spatial/temporal duplicate query inside a `BEGIN IMMEDIATE` transaction and rejects with `409 Conflict` if any new unacknowledged duplicate appeared.
+- **Optimistic concurrency:** Cases carry a monotonic `version`. Conflicting mutations return `409 Conflict`.
+- **Reassignment & `STALLED` recovery:** Re-sending from `STALLED` requires a prior `escalate` event after the latest `stall` plus a reason. Reassigning any previously assigned task requires a reason and records `<prev> -> <new>` in the audit log.
+- **Version-aware atomic timeouts:** Background and inline timeout checks use conditional SQL `UPDATE ... WHERE id=? AND state=? AND version=? AND <timestamp>=?` (`rowcount == 1`), so stale timers never overwrite freshly re-sent tasks or recent responder updates.
+- **Idempotency:** Mutating endpoints (`/api/reports`, `/api/cases/<id>/actions`) accept `Idempotency-Key`, bound in SQLite (`idempotency_keys`) to `(scope, owner_id, idem_key)` + canonical SHA-256 request fingerprint. Payload mismatch or concurrent in-progress reuse returns `409 Conflict`. `token` / `witness_token` are never stored in idempotency records or returned on replay.
+- **Immutable audit trail:** `events` has unique `event_id`, `correlation_id`, monotonic `seq`, and SQLite `BEFORE UPDATE` / `BEFORE DELETE` triggers blocking modification or deletion.
+- **Substantive metrics:** `exceptions_followed_up` counts only substantive recovery actions (`escalate`, `send_task`, `cancel`, `close`) after the latest exception transition; trivial notes are tracked separately in `exception_notes_only`.
 
 ---
 
-## 4. Project layout
+## 4. Privacy & Redaction
+
+- **URL-free witness tokens:** Query-string `?token=` is **rejected (`400`)**. Witnesses check case status via `POST /api/reports/<id>/status` (or `GET /api/reports/<id>`) with the **`X-Witness-Token`** (or `Authorization: Witness <token>`) header.
+- **Server-side redaction:** `redact_sensitive()` applies `NFKC` Unicode normalization and strips zero-width characters before redacting emails, phone numbers, PAN/Aadhaar-like IDs, and private address markers across `facility_view()` (`landmark` + `context`), `export()` (`landmark`, `context`, `reason`), and event reasons.
+- **Redacted exports:** `GET /api/export` uses an explicit allowlist — no `witness_token`, masked callback numbers, coarsened coordinates (`3` decimals, `~110 m`).
+- **Security headers:** Strict CSP (`script-src 'self'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, and `Cache-Control: no-store` on API responses.
+
+*(Note: regex redaction is defense-in-depth, not a complete PII/clinical DLP solution.)*
+
+---
+
+## 5. API Summary
+
+| Method | Path | Auth | Notes |
+|---|---|---|---|
+| GET | `/api/config` | public | Operators, responders, facilities, incident types, timers |
+| POST | `/api/auth/login` | public | `{ actor, passcode }` → HttpOnly session cookie + CSRF token |
+| GET | `/api/auth/session` | session | Current `{ account_id, role, actor, csrf_token, expires_at }` |
+| POST | `/api/auth/logout` | session/cookie | Revokes current session (CSRF required for cookie) |
+| POST | `/api/auth/logout-all` | session | Revokes all sessions for the current account |
+| POST | `/api/auth/change-password` | session | Rotates password and revokes old sessions |
+| POST | `/api/reports` | public | Creates case; supports `Idempotency-Key`; returns `{ id, token }` |
+| POST | `/api/reports/<id>/status` | `X-Witness-Token` | Witness status check (no token in URL) |
+| GET | `/api/cases` | operator | Paginated (`limit`, `offset`, `state`, `sort`) |
+| GET | `/api/cases/<id>/events` | operator | Paginated case timeline |
+| POST | `/api/cases/<id>/actions` | op / resp / fac | State transitions & notes; `expected_version` & `Idempotency-Key` |
+| GET | `/api/tasks` | responder | Paginated, strictly scoped to signed-in responder |
+| GET | `/api/handoffs` | facility | Paginated, redacted, strictly scoped to signed-in facility |
+| GET | `/api/metrics` | operator | SQL-side aggregations; optional `?since_hours=1..8760` |
+| GET | `/api/audit` | operator | Paginated audit log (`limit`, `offset`, `case_id`, `sort`) |
+| GET | `/api/export` | operator | Redacted allowlist JSON export (`limit <= 1000`) |
+| POST | `/api/demo/seed` | operator | Loads 2 synthetic Chennai ORR demo reports |
+
+All endpoints enforce per-IP sliding-window rate limits (`429` + `Retry-After`), body-size limits (`10 KB`, `413`), JSON depth (`<= 16`), strict `Content-Type` (`415`), and unexpected-field rejection (`400`).
+
+---
+
+## 6. Project Layout
 
 ```
 resqnet-poc/
-  start.bat          Windows one-click launcher (supports `start.bat fast`)
-  server.py          HTTP server + JSON API (standard library)
-  simulate.py        scripted synthetic run with a simulated clock
-  resqnet/core.py    incident store, state machine, timers, views, metrics
-  static/            single-page UI (index.html, app.js, style.css), no build step
-  tests/test_core.py unit tests
-  LICENSE            MIT License
-  .gitignore         ignores Python caches, local DBs, env and OS files
-  .gitattributes     consistent LF/CRLF line endings across platforms
+  start.bat                        Windows one-click launcher (`start.bat fast`)
+  build_release.py                 Clean ZIP packager + SHA-256 checksum
+  server.py                        Hardened stdlib HTTP server + JSON API
+  simulate.py                      Scripted synthetic run with simulated clock
+  resqnet/core.py                  SQLite store, auth, idempotency, state machine, metrics
+  static/                          No-build SPA (index.html, app.js, style.css)
+  tests/                           73 unit, security, API, perf & concurrency tests
+  LICENSE                          MIT License
+  .gitignore / .gitattributes      Repo hygiene & line-ending config
 ```
 
-### API summary
-
-| Method | Path | Who |
-|---|---|---|
-| POST | `/api/reports` | witness (no sign-in) returns case ID + private status token |
-| GET | `/api/reports/<id>?token=` | witness status |
-| GET | `/api/cases`, `/api/cases/<id>/events`, `/api/metrics`, `/api/audit` | operator |
-| POST | `/api/cases/<id>/actions` `{action, reason?, responder?, facility?, target?}` | operator / responder / facility |
-| GET | `/api/tasks` | responder |
-| GET | `/api/handoffs` | facility |
-
-Demo sign-in uses fixed role tokens (`op-demo`, `resp-07`, `resp-03`, `fac-city`, `fac-north`) sent as
-`Authorization: Bearer <token>`. The UI sends them for you.
-
 ---
 
-## 5. Frontend highlights
+## 7. Known Limitations (Honest Scope)
 
-- No build step, zero external dependencies (plain HTML, CSS, and JavaScript).
-- Scroll progress indicator, header elevation on scroll, and `IntersectionObserver`-based reveal animations (respecting `prefers-reduced-motion`).
-- Live case progress stepper in both the Witness receipt and Operator case detail view.
-- Keyboard-accessible in-app modals replacing native browser prompts (`Esc` to cancel, `Enter` to confirm).
-- Client-side live search filter for the Audit log table and JSON export.
-
----
-
-## 6. Limits (honest scope)
-
-- Demo tokens stand in for real sign-in. A pilot needs proper authentication, encryption at rest and a security review.
-- Responders and facilities are simulated. Integration with ERSS 112, ambulance services or hospitals happens only
-  with authorised partners, agreed procedures and written approval.
-- No map tiles are loaded, so it works offline; locations are coordinates plus a landmark.
-- Not presented as legally compliant. Privacy, telecom, health-data and emergency-service requirements must be
-  mapped with qualified stakeholders before any live pilot.
+- **Single-process in-memory stores:** `SessionStore` and `RateLimiter` are in-memory; multi-instance production deployments require a shared store (e.g., Redis) and trusted reverse-proxy IP handling.
+- **No built-in TLS or IdP/MFA:** Terminate TLS at a reverse proxy with `RESQNET_COOKIE_SECURE=1` outside `127.0.0.1`. Replace local PBKDF2 accounts with OAuth2/OIDC + MFA before any live pilot.
+- **Regex redaction limits:** Free-text redaction reduces accidental leakage of emails, phones, IDs, and private address markers, but cannot guarantee complete clinical/PII removal.
+- **Not legally certified:** Privacy, telecom, health-data, and emergency-service compliance must be reviewed with qualified stakeholders before any pilot.
