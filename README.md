@@ -62,7 +62,7 @@ py -m unittest discover -s tests -t .
 
 *(On Linux/macOS, substitute `python3` for `py`.)*
 
-Currently **140 automated tests** across 24 test modules cover core state-machine rules, individual per-account authentication & anti-impersonation, persistent password rotation, server-enforced `must_change_password`, real operator ownership & reassignment, mandatory closure reasons & state-based note/escalation policies, facility summary reassignment & dual timers, crash-atomic single-transaction idempotency, SQL-aggregated metrics & full frontend/backend pagination, TOCTOU duplicate gating, deterministic timeout races, hashed witness tokens & existence-oracle closure, hardened redaction, durable bounded SQLite sessions/rate limits & trusted proxies, HTTP hardening, and clean release packaging.
+Currently **155 automated tests** across 28 test modules cover core state-machine rules, individual per-account authentication & anti-impersonation, persistent password rotation, server-enforced `must_change_password`, real operator ownership & reassignment, mandatory closure reasons & state-based note/escalation policies, facility summary reassignment & dual timers, crash-atomic single-transaction idempotency, SQL-aggregated metrics & full frontend/backend pagination, TOCTOU duplicate gating, deterministic timeout races, hashed witness tokens & existence-oracle closure, hardened redaction, durable bounded SQLite sessions/rate limits (fail-closed capacity, no active eviction) & CIDR-validated trusted proxies, strict legacy session rejection, HTTP hardening, and clean release packaging.
 
 ### Clean release packaging
 
@@ -140,7 +140,7 @@ RECEIVED -> UNDER_REVIEW -> COORDINATING -> ASSIGNED -> EN_ROUTE -> ARRIVED -> A
 | GET | `/api/export` | operator | Redacted allowlist JSON export (`limit <= 1000`) |
 | POST | `/api/demo/seed` | operator | Loads 2 synthetic Chennai ORR demo reports |
 
-All endpoints enforce bounded, indexed SQLite-backed rate limits (`429` + `Retry-After`, `MAX_RATE_LIMIT_KEYS=20,000`, fail-closed on store error; honors `X-Forwarded-For` only from `RESQNET_TRUSTED_PROXIES`), body-size limits (`10 KB`, `413`), JSON depth (`<= 16`), strict `Content-Type` (`415`), and unexpected-field rejection (`400`). Responder (`/api/tasks`), facility (`/api/handoffs`), operator (`/api/cases`), and audit (`/api/audit`) views all render accessible `Page X of Y` pagination controls with stale-response sequence guards.
+All endpoints enforce bounded, indexed SQLite-backed rate limits (`429` + `Retry-After`, `MAX_RATE_LIMIT_KEYS=20,000`, fail-closed on capacity exhaustion or store error without evicting active victim keys; honors `X-Forwarded-For` only from valid IPs/CIDRs in `RESQNET_TRUSTED_PROXIES` and rejects malformed forwarding chains), body-size limits (`10 KB`, `413`), JSON depth (`<= 16`), strict `Content-Type` (`415`), and unexpected-field rejection (`400`). Responder (`/api/tasks`), facility (`/api/handoffs`), operator (`/api/cases`), and audit (`/api/audit`) views all render accessible `Page X of Y` pagination controls with stale-response sequence guards.
 
 ---
 
@@ -155,7 +155,7 @@ resqnet-poc/
   simulate.py                      Scripted synthetic run with simulated clock
   resqnet/core.py                  SQLite store, auth, sessions, rate limits, idempotency, state machine, metrics
   static/                          No-build SPA (index.html, app.js, style.css)
-  tests/                           140 unit, security, API, perf & concurrency tests
+  tests/                           155 unit, security, API, perf & concurrency tests
   LICENSE                          MIT License
   .gitignore / .gitattributes      Repo hygiene & line-ending config
 ```

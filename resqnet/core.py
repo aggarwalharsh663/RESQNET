@@ -66,7 +66,7 @@ NOTE_ALLOWED_STATES = {
     "escalate": {COORDINATING, ASSIGNED, EN_ROUTE, ARRIVED, DECLINED, UNREACHABLE, STALLED},
     "send_summary": {EN_ROUTE, ARRIVED},
     "merge_into": {RECEIVED, UNDER_REVIEW},
-    "note": set(MAIN_PATH) | EXCEPTIONS,
+    "note": (set(MAIN_PATH) - {ACKNOWLEDGED}) | EXCEPTIONS,
     "reassign_owner": set(MAIN_PATH) | EXCEPTIONS,
     "position_update": {ASSIGNED, EN_ROUTE},
     "flag_ack_overdue": {ARRIVED},
@@ -84,6 +84,34 @@ REDACT_AADHAAR_RE = re.compile(r"\b\d{4}[\s\-]?\d{4}[\s\-]?\d{4}\b")
 MAX_SESSIONS = 10_000
 MAX_RATE_LIMIT_KEYS = 20_000
 WITNESS_TOKEN_TTL_S = 7 * 24 * 3600  # 7 days default bearer token lifetime
+REDACT_SUM_ID_RE = re.compile(r"\bSUM-[0-9a-f]{12}\b", re.IGNORECASE)
+REDACT_VEHICLE_RE = re.compile(
+    r"\b(?:[A-Z]{2}[\s\-]?\d{1,2}[\s\-]?[A-Z]{1,3}[\s\-]?\d{4})\b"
+    r"|\b(?:reg(?:istration)?|vehicle(?:\s+no\.?)?|plate(?:\s+no\.?)?|number\s*plate)\s*[:#\-]?\s*[A-Z0-9][A-Z0-9\-\s]{4,14}\b",
+    re.IGNORECASE,
+)
+REDACT_NAME_LABEL_RE = re.compile(
+    r"\b(?:patient(?:\s+name)?|victim(?:\s+name)?|injured(?:\s+person)?|caller(?:\s+name)?|driver(?:\s+name)?|name)"
+    r"\s*(?:is|:|\-)\s*([A-Z][a-zA-Z.'\-]*(?:\s+[A-Z][a-zA-Z.'\-]*){0,3})",
+    re.IGNORECASE,
+)
+REDACT_TITLE_NAME_RE = re.compile(
+    r"\b(?:mr|mrs|ms|miss|dr|shri|smt|kumari)\.?\s+[A-Z][a-zA-Z.'\-]+(?:\s+[A-Z][a-zA-Z.'\-]+){0,2}",
+    re.IGNORECASE,
+)
+REDACT_CLINICAL_RE = re.compile(
+    r"\b(?:diagnosed\s+with|history\s+of|suffering\s+from|on\s+medication(?:\s+for)?|allergic\s+to|prescribed)"
+    r"\s+[^,.;\n]{2,60}"
+    r"|\b(?:diabet(?:es|ic)|asthma(?:tic)?|hypertension|hiv(?:\+ve|\s+positive)?|tuberculosis|epilep(?:sy|tic)|"
+    r"seizure(?:s)?|cardiac\s+arrest|heart\s+attack|stroke|hemorrhage|haemorrhage|internal\s+bleeding|"
+    r"concussion|fracture(?:d)?|unconscious|comatose|pregnant|insulin|metformin|warfarin|aspirin|"
+    r"chemotherapy|dialysis|bp\s*[:=]?\s*\d{2,3}/\d{2,3}|spo2\s*[:=]?\s*\d{2,3}%?)\b",
+    re.IGNORECASE,
+)
+REDACT_DOB_RE = re.compile(
+    r"\b(?:dob|date\s+of\s+birth|born\s+on)\s*[:\-]?\s*\d{1,4}[\-/\.]\d{1,2}[\-/\.]\d{1,4}\b",
+    re.IGNORECASE,
+)
 REDACT_PHONE_RE = re.compile(r"(?:(?:\+|00)\d{1,3}[\s\-.]?)?(?:\(?\d{2,5}\)?[\s\-.]?){2,}\d{2,5}")
 REDACT_LABEL_PHONE_RE = re.compile(
     r"\b(?:call(?:\s+me)?|callback|contact|phone|mob(?:ile)?|whatsapp|tel)\b[:\s\-]*(?:at\s+)?[+\d][\d\s\-.()]{6,}\d",
@@ -124,6 +152,10 @@ class RuleError(Exception):
 
 class RateLimitError(RuleError):
     """Raised when a caller exceeds the allowed request rate (maps to HTTP 429)."""
+
+
+class SessionCapacityError(RuleError):
+    """Raised when active session capacity is exhausted (maps to HTTP 503; never evicts active sessions)."""
 
 
 class ConflictError(RuleError):
@@ -180,23 +212,50 @@ _DUMMY_WITNESS_HASH = hash_witness_token("invalid-dummy-token", "RQ-0000")
 
 
 def redact_sensitive(text):
-    """Unicode-normalized redaction of emails, phone numbers, IDs, callback labels, and private address markers.
+    """Unicode-normalized, deterministic defense-in-depth redaction for PII, clinical, and transport identifiers.
 
-    Defense-in-depth safeguard only; primary privacy control is role-based field allowlisting.
+    Primary privacy control is strict role-based field allowlisting. Pattern-based redaction reduces
+    accidental leakage in free text but is NOT a guarantee of complete clinical/PII removal or legal compliance.
     """
-    s = unicodedata.normalize("NFKC", str(text or ""))
+    if text is None:
+        return ""
+    s = unicodedata.normalize("NFKC", str(text))
     s = ZERO_WIDTH_RE.sub("", s)
+    # Preserve synthetic summary IDs (SUM-<12 hex>) so random digit runs are not false-positived as phones.
+    preserved = {}
+    def _save_sum_id(m):
+        tok = f"\x00SUMID{len(preserved)}\x00"
+        preserved[tok] = m.group(0)
+        return tok
+    s = REDACT_SUM_ID_RE.sub(_save_sum_id, s)
     s = REDACT_EMAIL_RE.sub("[redacted-email]", s)
     s = REDACT_PAN_RE.sub("[redacted-id]", s)
     s = REDACT_AADHAAR_RE.sub("[redacted-id]", s)
+    s = REDACT_DOB_RE.sub("[redacted-dob]", s)
+    s = REDACT_VEHICLE_RE.sub("[redacted-vehicle]", s)
     s = REDACT_LABEL_PHONE_RE.sub("[redacted-phone]", s)
-    # Redact phone-like sequences with >= 8 digits
     def _mask_phone_match(m):
         digits = sum(ch.isdigit() for ch in m.group(0))
         return "[redacted-phone]" if digits >= 8 else m.group(0)
     s = REDACT_PHONE_RE.sub(_mask_phone_match, s)
+    s = REDACT_NAME_LABEL_RE.sub(lambda m: m.group(0).replace(m.group(1), "[redacted-name]"), s)
+    s = REDACT_TITLE_NAME_RE.sub("[redacted-name]", s)
+    s = REDACT_CLINICAL_RE.sub("[redacted-clinical]", s)
     s = REDACT_ADDR_RE.sub("[redacted-address]", s)
+    for tok, orig in preserved.items():
+        s = s.replace(tok, orig)
     return s
+
+
+def redact_nested(obj):
+    """Recursively apply redact_sensitive() to strings inside nested dicts/lists without mutating input."""
+    if isinstance(obj, str):
+        return redact_sensitive(obj)
+    if isinstance(obj, dict):
+        return {k: redact_nested(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [redact_nested(v) for v in obj]
+    return obj
 
 
 def _strict_number(value):
@@ -799,13 +858,7 @@ class Store:
                 )
                 cnt = self.db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
                 if cnt >= max_sessions:
-                    overflow = cnt - max_sessions + 1
-                    self.db.execute(
-                        "DELETE FROM sessions WHERE token_hash IN ("
-                        "  SELECT token_hash FROM sessions ORDER BY last_seen_at ASC LIMIT ?"
-                        ")",
-                        (overflow,),
-                    )
+                    raise SessionCapacityError("Session capacity reached; please sign out of an existing session or try again later.")
                 self.db.execute(
                     "INSERT INTO sessions("
                     "token_hash,account_id,role,actor,password_version,must_change_password,"
@@ -913,20 +966,14 @@ class Store:
                             (b, k),
                         )
                         return
-                    # New or expired window: prune expired rows only when near capacity
+                    # New or expired window: prune ONLY expired rows; never evict active security state.
                     if row is None:
                         cnt = self.db.execute("SELECT COUNT(*) FROM rate_limits").fetchone()[0]
                         if cnt >= max_keys:
                             self.db.execute("DELETE FROM rate_limits WHERE expires_at <= ?", (now,))
                             cnt2 = self.db.execute("SELECT COUNT(*) FROM rate_limits").fetchone()[0]
                             if cnt2 >= max_keys:
-                                overflow = cnt2 - max_keys + 1
-                                self.db.execute(
-                                    "DELETE FROM rate_limits WHERE (bucket, key) IN ("
-                                    "  SELECT bucket, key FROM rate_limits ORDER BY expires_at ASC LIMIT ?"
-                                    ")",
-                                    (overflow,),
-                                )
+                                raise RateLimitError("Rate-limit capacity reached. Please wait and try again.")
                     exp = now + win_s
                     self.db.execute(
                         "INSERT INTO rate_limits(bucket,key,window_start,window_s,count,expires_at)"
@@ -1274,7 +1321,7 @@ class Store:
                         )
 
                 if action == "send_task":
-                    if frm in (STALLED, DECLINED) and self.require_escalation_for_stalled:
+                    if frm in (STALLED, DECLINED, UNREACHABLE) and self.require_escalation_for_stalled:
                         if not self._has_escalation_since_last_exception(cid, frm):
                             raise RuleError(f"Before re-sending a {frm} task, record an escalation with a reason")
                         if not reason:
@@ -1404,20 +1451,32 @@ class Store:
             fac = str(kw["facility"]).strip()
             prev_fac = str(c.get("facility") or "").strip()
             reassign_reason = ""
-            if prev_fac and prev_fac != fac:
-                if not reason:
-                    raise RuleError("Reassigning a facility summary requires a reason")
-                reassign_reason = reason
-            # Preserve the original summary delivery timestamp across reassignments.
+            is_same_fac_resend = False
+            if prev_fac:
+                if prev_fac != fac:
+                    if not reason:
+                        raise RuleError("Reassigning a facility summary requires a reason")
+                    reassign_reason = reason
+                else:
+                    if not reason:
+                        raise RuleError("Resending a facility summary requires a reason")
+                    is_same_fac_resend = True
+                    reassign_reason = reason
+            # Preserve the original summary delivery timestamp across resends and reassignments.
             first_row = self.db.execute(
                 "SELECT MIN(sent_at) FROM facility_summaries WHERE case_id=?", (cid,)
             ).fetchone()
             orig_sent = float(first_row[0]) if first_row and first_row[0] is not None else now
             summary_id = f"SUM-{secrets.token_hex(6)}"
-            upd.update(facility=fac, summary_sent=now)
-            if reassign_reason:
+            if is_same_fac_resend:
+                # Same-facility manual resend MUST NOT reset the active acknowledgement timer.
+                upd["facility"] = fac
+                ev_reason = f"{summary_id} · resent to {fac}: {reassign_reason}"
+            elif reassign_reason:
+                upd.update(facility=fac, summary_sent=now)
                 ev_reason = f"{summary_id} · reassigned {prev_fac} -> {fac}: {reassign_reason}"
             else:
+                upd.update(facility=fac, summary_sent=now)
                 ev_reason = f"{summary_id} · {reason or fac}"
             self._event(cid, role, actor, action, st, st, ev_reason, correlation_id=correlation_id)
             sent_seq = self.db.execute("SELECT last_insert_rowid()").fetchone()[0]
@@ -1426,7 +1485,8 @@ class Store:
                 "summary_id,case_id,facility,previous_facility,reassignment_reason,"
                 "original_summary_sent,sent_at,sent_seq)"
                 " VALUES(?,?,?,?,?,?,?,?)",
-                (summary_id, cid, fac, prev_fac if reassign_reason else "", reassign_reason, orig_sent, now, sent_seq),
+                (summary_id, cid, fac, prev_fac if (reassign_reason or is_same_fac_resend) else "",
+                 reassign_reason, orig_sent, now, sent_seq),
             )
             reason = None
         elif action == "merge_into":
@@ -1795,10 +1855,45 @@ class Store:
             }
 
     def export(self, limit=MAX_EXPORT_ROWS):
-        """Privacy-safe operational export using explicit field allowlist (no witness_token, masked callback)."""
+        """Privacy-safe consistent-snapshot export: newest `limit` cases and ONLY their events."""
         with self.lock:
             lim = max(1, min(MAX_EXPORT_ROWS, int(limit)))
-            cases = self.all_cases(limit=lim, offset=0)
+            max_events = min(MAX_EXPORT_ROWS * 10, lim * 50)
+            self.db.execute("BEGIN")
+            try:
+                cases = [
+                    dict(r) for r in self.db.execute(
+                        "SELECT * FROM cases ORDER BY created DESC, id DESC LIMIT ?",
+                        (lim,),
+                    )
+                ]
+                case_ids = [c["id"] for c in cases]
+                ev = []
+                events_truncated = False
+                if case_ids:
+                    # Chunk IN (...) clauses to stay well within SQLite's variable limit.
+                    rows = []
+                    for i in range(0, len(case_ids), 500):
+                        chunk = case_ids[i:i + 500]
+                        ph = ",".join("?" for _ in chunk)
+                        rows.extend(
+                            dict(r) for r in self.db.execute(
+                                f"SELECT * FROM events WHERE case_id IN ({ph}) ORDER BY seq ASC",
+                                tuple(chunk),
+                            )
+                        )
+                    rows.sort(key=lambda r: r["seq"])
+                    if len(rows) > max_events:
+                        events_truncated = True
+                        ev = rows[:max_events]
+                    else:
+                        ev = rows
+                exported_at = self.clock()
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+
             safe_cases = [
                 {
                     "id": c["id"],
@@ -1821,7 +1916,6 @@ class Store:
                 }
                 for c in cases
             ]
-            ev = self.events(limit=min(MAX_EXPORT_ROWS, lim * 5), offset=0)
             safe_events = [
                 {
                     "event_id": e["event_id"],
@@ -1837,4 +1931,19 @@ class Store:
                 }
                 for e in ev
             ]
-            return json.dumps({"cases": safe_cases, "events": safe_events}, indent=2, default=str)
+            return json.dumps(
+                {
+                    "metadata": {
+                        "exported_at": exported_at,
+                        "snapshot_scope": "latest_cases_with_events",
+                        "limit": lim,
+                        "case_count": len(safe_cases),
+                        "event_count": len(safe_events),
+                        "events_truncated": events_truncated,
+                    },
+                    "cases": safe_cases,
+                    "events": safe_events,
+                },
+                indent=2,
+                default=str,
+            )

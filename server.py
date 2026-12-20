@@ -6,6 +6,7 @@ Fast timers for a live demo:  RESQNET_FAST=1 python3 server.py
 from collections import deque
 from http.cookies import SimpleCookie
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -17,7 +18,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 from resqnet.core import (
-    Store, RuleError, RateLimitError, ConflictError, NotFoundError,
+    Store, RuleError, RateLimitError, SessionCapacityError, ConflictError, NotFoundError,
     MAX_PAGE_SIZE, DEFAULT_PAGE_SIZE, INCIDENT_TYPES, request_fingerprint,
 )
 
@@ -55,9 +56,38 @@ SESSION_COOKIE = "resqnet_session"
 SESSION_TTL_S = int(os.environ.get("RESQNET_SESSION_TTL_S", "3600"))
 SESSION_IDLE_TTL_S = int(os.environ.get("RESQNET_SESSION_IDLE_TTL_S", "1800"))
 COOKIE_SECURE = os.environ.get("RESQNET_COOKIE_SECURE", "").strip() == "1"
+def _parse_trusted_proxy_networks(raw_csv):
+    nets = []
+    for item in (raw_csv or "").split(","):
+        s = item.strip()
+        if not s:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(s, strict=False))
+        except ValueError:
+            continue
+    return tuple(nets)
+
+
 TRUSTED_PROXIES = {
     x.strip() for x in os.environ.get("RESQNET_TRUSTED_PROXIES", "").split(",") if x.strip()
 }
+TRUSTED_PROXY_NETWORKS = _parse_trusted_proxy_networks(os.environ.get("RESQNET_TRUSTED_PROXIES", ""))
+
+
+def _parse_ip(value):
+    try:
+        return ipaddress.ip_address(str(value or "").strip())
+    except ValueError:
+        return None
+
+
+def _is_trusted_proxy(ip_obj):
+    if ip_obj is None:
+        return False
+    if str(ip_obj) in TRUSTED_PROXIES:
+        return True
+    return any(ip_obj in net for net in TRUSTED_PROXY_NETWORKS)
 
 store = Store(DB_PATH, timeouts=TIMEOUTS)
 _PASSWORD_DRIFT_WARNINGS = []
@@ -309,18 +339,26 @@ class Handler(BaseHTTPRequestHandler):
         self._write_body(body)
 
     def _client_ip(self):
-        peer = self.client_address[0] if self.client_address else "unknown"
-        # Only parse X-Forwarded-For when the direct peer is in TRUSTED_PROXIES.
-        if peer in TRUSTED_PROXIES:
-            xff = self.headers.get("X-Forwarded-For") or ""
-            if xff:
-                parts = [p.strip() for p in xff.split(",") if p.strip()]
-                for ip in reversed(parts):
-                    if ip not in TRUSTED_PROXIES:
-                        return ip
-                if parts:
-                    return parts[0]
-        return peer
+        peer_raw = self.client_address[0] if self.client_address else "unknown"
+        peer_ip = _parse_ip(peer_raw)
+        # Only parse X-Forwarded-For when the direct peer is a verified trusted proxy IP/network.
+        if peer_ip is None or not _is_trusted_proxy(peer_ip):
+            return str(peer_ip) if peer_ip is not None else "unknown"
+        xff = self.headers.get("X-Forwarded-For") or ""
+        if not xff.strip():
+            return str(peer_ip)
+        parts = [p.strip() for p in xff.split(",")]
+        parsed_chain = []
+        for part in parts:
+            ip_obj = _parse_ip(part)
+            if ip_obj is None:
+                # Malformed forwarding chain: reject entire header and fall back to verified peer IP.
+                return str(peer_ip)
+            parsed_chain.append(ip_obj)
+        for ip_obj in reversed(parsed_chain):
+            if not _is_trusted_proxy(ip_obj):
+                return str(ip_obj)
+        return str(peer_ip)
 
     def _check_origin(self):
         origin = (self.headers.get("Origin") or "").strip()
@@ -363,13 +401,19 @@ class Handler(BaseHTTPRequestHandler):
         if sess is None:
             limiter.check("auth_fail", self._client_ip(), limit=30, window_s=60)
             raise AuthError("Session expired or invalid")
-        # Read authoritative live account state so CLI rotations, disables, and forced changes apply immediately.
+        # Read authoritative live account state; reject missing/disabled accounts and invalid/legacy password_version.
         auth_state = store.get_account_auth_state(sess["account_id"])
-        if sess.get("password_version") is not None:
-            if auth_state is None or auth_state["password_version"] != sess["password_version"]:
-                sessions.revoke(tok)
-                raise AuthError("Session expired or invalid")
-        must_change = bool(auth_state["must_change_password"]) if auth_state is not None else bool(sess.get("must_change_password"))
+        sess_pv = sess.get("password_version")
+        if (
+            auth_state is None
+            or sess_pv is None
+            or isinstance(sess_pv, bool)
+            or not isinstance(sess_pv, int)
+            or auth_state["password_version"] != sess_pv
+        ):
+            sessions.revoke(tok)
+            raise AuthError("Session expired or invalid")
+        must_change = bool(auth_state["must_change_password"])
         sess["must_change_password"] = must_change
         # Require CSRF header on state-changing cookie-authenticated requests
         if require_csrf and source == "cookie":
@@ -439,6 +483,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             store.check_timeouts()
             fn()
+        except SessionCapacityError as e:
+            self._json(503, {"error": str(e)})
         except RateLimitError as e:
             self._json(429, {"error": str(e)}, {"Retry-After": "60"})
         except AuthError as e:

@@ -77,6 +77,7 @@ class HttpApiSecurityTests(unittest.TestCase):
     def setUpClass(cls):
         cls._orig_store = server.store
         cls.test_store = Store()
+        server.provision_default_accounts(cls.test_store, production=False)
         server.store = cls.test_store
         server.limiter.reset()
         server.sessions.reset()

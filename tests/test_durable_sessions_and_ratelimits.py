@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 import server
-from resqnet.core import RateLimitError, Store, hash_session_token
+from resqnet.core import RateLimitError, SessionCapacityError, Store, hash_session_token
 
 
 class _Clock:
@@ -69,11 +69,19 @@ class DurableSessionsAndRateLimitsTests(unittest.TestCase):
         self.clk.t += 51
         self.assertIsNone(self.store_a.lookup_session(s2["token"], idle_ttl_s=60))
 
-        # Bounded growth cap
-        for i in range(10):
+        # Bounded growth cap: reject new session creation when full (never evict active sessions)
+        self.store_a.reset_sessions()
+        active = [
             self.store_a.create_session(f"op-{i}", "operator", f"Op {i}", max_sessions=5)
+            for i in range(5)
+        ]
+        with self.assertRaises(SessionCapacityError):
+            self.store_a.create_session("op-overflow", "operator", "Op Overflow", max_sessions=5)
+        # All 5 existing active sessions remain preserved
+        for s in active:
+            self.assertIsNotNone(self.store_a.lookup_session(s["token"]))
         cnt = self.store_a.db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
-        self.assertLessEqual(cnt, 5)
+        self.assertEqual(cnt, 5)
 
     def test_rate_limiter_shared_across_processes_bounded_and_fail_closed(self):
         # Shared enforcement across store_a and store_b
@@ -87,12 +95,17 @@ class DurableSessionsAndRateLimitsTests(unittest.TestCase):
         self.clk.t += 61
         self.store_b.check_rate_limit("auth_login", "10.0.0.1", limit=3, window_s=60)
 
-        # High-cardinality attacker keys stay strictly bounded
+        # High-cardinality attacker keys stay strictly bounded (fail closed, never evict active victim keys)
         self.store_a.reset_rate_limits()
-        for i in range(25):
-            self.store_a.check_rate_limit("submit", f"203.0.113.{i}", limit=5, window_s=60, max_keys=5)
+        for i in range(5):
+            self.store_a.check_rate_limit("submit", f"203.0.113.{i}", limit=1, window_s=60, max_keys=5)
+        with self.assertRaises(RateLimitError):
+            self.store_a.check_rate_limit("submit", "203.0.113.99", limit=1, window_s=60, max_keys=5)
+        # Victim key 203.0.113.0 was NOT evicted and remains limited
+        with self.assertRaises(RateLimitError):
+            self.store_a.check_rate_limit("submit", "203.0.113.0", limit=1, window_s=60, max_keys=5)
         cnt = self.store_a.db.execute("SELECT COUNT(*) FROM rate_limits").fetchone()[0]
-        self.assertLessEqual(cnt, 5)
+        self.assertEqual(cnt, 5)
 
         # Fail closed on SQLite operational error
         with mock.patch.object(self.store_a, "_tx", side_effect=sqlite3.OperationalError("disk busy")):

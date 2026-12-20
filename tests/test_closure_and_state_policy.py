@@ -107,7 +107,8 @@ class ClosureAndStatePolicyTests(unittest.TestCase):
             self.store.act(ack_cid, "operator", "Operator 01", "escalate", reason="already closed")
 
     def test_note_requires_reason_role_and_non_terminal_state(self):
-        cid = self._advance_to_acknowledged(self._new_case("+919800000055"))
+        cid = self._new_case("+919800000055")
+        self.store.act(cid, "operator", "Operator 01", "start_review", owner_account_id="op-01")
 
         # Empty / whitespace / oversized rejected
         for bad_reason in ("", "   ", "n" * (MAX_REASON_LEN + 1)):
@@ -118,10 +119,23 @@ class ClosureAndStatePolicyTests(unittest.TestCase):
         with self.assertRaises(RuleError):
             self.store.act(cid, "responder", "SIM-07", "note", reason="not allowed")
 
-        # Allowed while non-terminal
+        # Allowed while pre-acknowledgement
         self.store.act(cid, "operator", "Operator 01", "note", reason="coordinating follow-up")
 
-        # Denied on CLOSED and CANCELLED
+        # Denied after ACKNOWLEDGED and on CLOSED / CANCELLED
+        self.store.act(cid, "operator", "Operator 01", "verify_callback")
+        self.store.act(cid, "operator", "Operator 01", "confirm_location")
+        self.store.act(cid, "operator", "Operator 01", "check_duplicates")
+        self.store.act(cid, "operator", "Operator 01", "approve")
+        self.store.act(cid, "operator", "Operator 01", "send_task", responder="SIM-07")
+        self.store.act(cid, "responder", "SIM-07", "accept")
+        self.store.act(cid, "responder", "SIM-07", "en_route")
+        self.store.act(cid, "responder", "SIM-07", "arrived")
+        self.store.act(cid, "operator", "Operator 01", "send_summary", facility="ED")
+        self.store.act(cid, "facility", "ED", "acknowledge")
+        with self.assertRaises(RuleError):
+            self.store.act(cid, "operator", "Operator 01", "note", reason="post ack note")
+
         self.store.act(cid, "operator", "Operator 01", "close", reason="complete")
         with self.assertRaises(RuleError):
             self.store.act(cid, "operator", "Operator 01", "note", reason="post close note")
