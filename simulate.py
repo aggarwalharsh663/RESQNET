@@ -61,7 +61,7 @@ def main():
     clk.at("20:32")
     s.act(a, "facility", "City Hospital ED (simulated)", "acknowledge")
     clk.at("20:40")
-    s.act(a, O, OP, "close")
+    s.act(a, O, OP, "close", reason="hospital acknowledged receipt; synthetic run complete")
 
     # ---- RQ-1043: injected failure, nobody accepts the task
     clk.at("20:58")

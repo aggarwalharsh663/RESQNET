@@ -56,11 +56,13 @@ By default the server binds to **`127.0.0.1:8000`**. On startup, if per-account 
 ### Scripted simulation & tests
 
 ```bash
-python3 simulate.py
-python3 -m unittest discover -s tests -t .
+py simulate.py
+py -m unittest discover -s tests -t .
 ```
 
-Currently **73 automated tests** cover core state-machine rules, individual per-account authentication & anti-impersonation, DB-backed idempotency security, SQL-aggregated metrics & pagination, TOCTOU duplicate gating & workflow integrity, deterministic timeout races, privacy/redaction, URL-free witness tokens, HTTP hardening, and clean release packaging.
+*(On Linux/macOS, substitute `python3` for `py`.)*
+
+Currently **140 automated tests** across 24 test modules cover core state-machine rules, individual per-account authentication & anti-impersonation, persistent password rotation, server-enforced `must_change_password`, real operator ownership & reassignment, mandatory closure reasons & state-based note/escalation policies, facility summary reassignment & dual timers, crash-atomic single-transaction idempotency, SQL-aggregated metrics & full frontend/backend pagination, TOCTOU duplicate gating, deterministic timeout races, hashed witness tokens & existence-oracle closure, hardened redaction, durable bounded SQLite sessions/rate limits & trusted proxies, HTTP hardening, and clean release packaging.
 
 ### Clean release packaging
 
@@ -78,8 +80,9 @@ Produces `dist/resqnet-release.zip` and `dist/resqnet-release.zip.sha256`, stric
 - Every operator, responder, and facility account has a unique `account_id`, unique `actor`, and its own salted **PBKDF2-HMAC-SHA256** (`260,000` iterations) password hash in SQLite (`accounts` table).
 - `POST /api/auth/login` authenticates strictly by `actor` + `passcode`. Caller-supplied `role` cannot select or override account identity. Unknown users, wrong passwords, role mismatches, and locked accounts return the identical `401 Invalid credentials` message (anti-enumeration with dummy PBKDF2 hash).
 - **Brute-force protection:** Per-account lockout (`5` consecutive failures → `300 s` lock) plus per-IP rate limiting (`15` login attempts per `60 s`).
-- **Sessions & CSRF:** Server-side `SessionStore` issues CSPRNG session tokens stored in **`HttpOnly; SameSite=Strict`** cookies (`Secure` when `RESQNET_COOKIE_SECURE=1`). Cookie-authenticated state-changing requests require **`X-CSRF-Token`** and matching `Origin` header.
-- **Account-level revocation & rotation:** `POST /api/auth/logout` revokes the current session; `POST /api/auth/logout-all` revokes all active sessions for that `account_id`; `POST /api/auth/change-password` verifies the current password, rotates the salted hash, revokes all old sessions, and issues one fresh session.
+- **Sessions & CSRF:** Durable, bounded SQLite-backed `SessionStore` (`sessions` table, `MAX_SESSIONS=10,000`) stores only domain-separated SHA-256 token digests (`sha256:`), enforces both **idle expiry** (`RESQNET_SESSION_IDLE_TTL_S`, default `1800 s`) and **absolute expiry** (`RESQNET_SESSION_TTL_S`, default `3600 s`), and issues **`HttpOnly; SameSite=Strict`** cookies (`Secure` when `RESQNET_COOKIE_SECURE=1`). Cookie-authenticated state-changing requests require **`X-CSRF-Token`** and matching `Origin` header.
+- **Password rotation & `must_change_password`:** Startup **never silently overwrites** existing passwords in a persistent DB; differing `RESQNET_PASS_*` values emit a secret-free drift warning unless `RESQNET_ROTATE_PASSWORDS=1` is set explicitly. Use `py rotate_password.py --db resqnet.db --account <id>` (interactive or `--password-env`) to rotate passwords administratively, bump `password_version`, record a secret-free audit row, and invalidate existing sessions immediately. Accounts with `must_change_password=1` are blocked **server-side** (`HTTP 403`, `code: "password_change_required"`) on all protected routes except `/api/auth/session`, `/api/auth/change-password`, `/api/auth/logout`, and `/api/auth/logout-all`.
+- **Account-level revocation & rotation:** `POST /api/auth/logout` revokes the current session; `POST /api/auth/logout-all` revokes all active sessions for that `account_id`; `POST /api/auth/change-password` verifies the current password, rotates the salted hash, clears `must_change_password`, revokes all old sessions, and issues one fresh session.
 
 ---
 
@@ -97,7 +100,8 @@ RECEIVED -> UNDER_REVIEW -> COORDINATING -> ASSIGNED -> EN_ROUTE -> ARRIVED -> A
 - **Optimistic concurrency:** Cases carry a monotonic `version`. Conflicting mutations return `409 Conflict`.
 - **Reassignment & `STALLED` recovery:** Re-sending from `STALLED` requires a prior `escalate` event after the latest `stall` plus a reason. Reassigning any previously assigned task requires a reason and records `<prev> -> <new>` in the audit log.
 - **Version-aware atomic timeouts:** Background and inline timeout checks use conditional SQL `UPDATE ... WHERE id=? AND state=? AND version=? AND <timestamp>=?` (`rowcount == 1`), so stale timers never overwrite freshly re-sent tasks or recent responder updates.
-- **Idempotency:** Mutating endpoints (`/api/reports`, `/api/cases/<id>/actions`) accept `Idempotency-Key`, bound in SQLite (`idempotency_keys`) to `(scope, owner_id, idem_key)` + canonical SHA-256 request fingerprint. Payload mismatch or concurrent in-progress reuse returns `409 Conflict`. `token` / `witness_token` are never stored in idempotency records or returned on replay.
+- **Real operator ownership & closure policy:** Cases store real authenticated `owner` and `owner_account_id` (anonymous reports start `unassigned`; legacy unattributable rows migrate to `legacy_unknown`). Reassigning ownership (`reassign_owner`), closing a case (`close`), adding notes (`note`), escalating (`escalate`), and reassigning a facility summary (`send_summary` to a new facility) all require a non-empty reason (`1–500` chars; oversized reasons rejected). Notes and escalations are restricted by centralized `NOTE_ALLOWED_STATES`. Facility summaries track dual metrics: `avg_ack_latency_s` (delivery-specific) and `avg_orig_ack_latency_s` (from original first summary delivery).
+- **Idempotency:** Mutating endpoints (`/api/reports`, `/api/cases/<id>/actions`) accept `Idempotency-Key`, executed **crash-atomically inside one single `BEGIN IMMEDIATE` transaction** alongside the business action (`submit_report_idempotent()`, `act_idempotent()`), bound in SQLite (`idempotency_keys`) to `(scope, owner_id, idem_key)` + canonical SHA-256 request fingerprint. Payload mismatch returns `409 Conflict`. `token` / `witness_token` are never stored in idempotency records or returned on replay.
 - **Immutable audit trail:** `events` has unique `event_id`, `correlation_id`, monotonic `seq`, and SQLite `BEFORE UPDATE` / `BEFORE DELETE` triggers blocking modification or deletion.
 - **Substantive metrics:** `exceptions_followed_up` counts only substantive recovery actions (`escalate`, `send_task`, `cancel`, `close`) after the latest exception transition; trivial notes are tracked separately in `exception_notes_only`.
 
@@ -105,7 +109,7 @@ RECEIVED -> UNDER_REVIEW -> COORDINATING -> ASSIGNED -> EN_ROUTE -> ARRIVED -> A
 
 ## 4. Privacy & Redaction
 
-- **URL-free witness tokens:** Query-string `?token=` is **rejected (`400`)**. Witnesses check case status via `POST /api/reports/<id>/status` (or `GET /api/reports/<id>`) with the **`X-Witness-Token`** (or `Authorization: Witness <token>`) header.
+- **URL-free, hashed, oracle-free witness tokens:** Query-string `?token=` is **rejected (`400`)**. Witnesses check case status via `POST /api/reports/<id>/status` (or `GET /api/reports/<id>`) with the **`X-Witness-Token`** (or `Authorization: Witness <token>`) header. Only a case-bound SHA-256 digest (`sha256:`) is stored in SQLite, with 7-day expiry and revocation support. Nonexistent case IDs, wrong tokens, cross-case tokens, expired tokens, and revoked tokens all return the identical `403 Not authorised for this case` response.
 - **Server-side redaction:** `redact_sensitive()` applies `NFKC` Unicode normalization and strips zero-width characters before redacting emails, phone numbers, PAN/Aadhaar-like IDs, and private address markers across `facility_view()` (`landmark` + `context`), `export()` (`landmark`, `context`, `reason`), and event reasons.
 - **Redacted exports:** `GET /api/export` uses an explicit allowlist — no `witness_token`, masked callback numbers, coarsened coordinates (`3` decimals, `~110 m`).
 - **Security headers:** Strict CSP (`script-src 'self'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, and `Cache-Control: no-store` on API responses.
@@ -136,7 +140,7 @@ RECEIVED -> UNDER_REVIEW -> COORDINATING -> ASSIGNED -> EN_ROUTE -> ARRIVED -> A
 | GET | `/api/export` | operator | Redacted allowlist JSON export (`limit <= 1000`) |
 | POST | `/api/demo/seed` | operator | Loads 2 synthetic Chennai ORR demo reports |
 
-All endpoints enforce per-IP sliding-window rate limits (`429` + `Retry-After`), body-size limits (`10 KB`, `413`), JSON depth (`<= 16`), strict `Content-Type` (`415`), and unexpected-field rejection (`400`).
+All endpoints enforce bounded, indexed SQLite-backed rate limits (`429` + `Retry-After`, `MAX_RATE_LIMIT_KEYS=20,000`, fail-closed on store error; honors `X-Forwarded-For` only from `RESQNET_TRUSTED_PROXIES`), body-size limits (`10 KB`, `413`), JSON depth (`<= 16`), strict `Content-Type` (`415`), and unexpected-field rejection (`400`). Responder (`/api/tasks`), facility (`/api/handoffs`), operator (`/api/cases`), and audit (`/api/audit`) views all render accessible `Page X of Y` pagination controls with stale-response sequence guards.
 
 ---
 
@@ -146,11 +150,12 @@ All endpoints enforce per-IP sliding-window rate limits (`429` + `Retry-After`),
 resqnet-poc/
   start.bat                        Windows one-click launcher (`start.bat fast`)
   build_release.py                 Clean ZIP packager + SHA-256 checksum
+  rotate_password.py               Explicit administrative password-rotation CLI
   server.py                        Hardened stdlib HTTP server + JSON API
   simulate.py                      Scripted synthetic run with simulated clock
-  resqnet/core.py                  SQLite store, auth, idempotency, state machine, metrics
+  resqnet/core.py                  SQLite store, auth, sessions, rate limits, idempotency, state machine, metrics
   static/                          No-build SPA (index.html, app.js, style.css)
-  tests/                           73 unit, security, API, perf & concurrency tests
+  tests/                           140 unit, security, API, perf & concurrency tests
   LICENSE                          MIT License
   .gitignore / .gitattributes      Repo hygiene & line-ending config
 ```
@@ -159,7 +164,10 @@ resqnet-poc/
 
 ## 7. Known Limitations (Honest Scope)
 
-- **Single-process in-memory stores:** `SessionStore` and `RateLimiter` are in-memory; multi-instance production deployments require a shared store (e.g., Redis) and trusted reverse-proxy IP handling.
-- **No built-in TLS or IdP/MFA:** Terminate TLS at a reverse proxy with `RESQNET_COOKIE_SECURE=1` outside `127.0.0.1`. Replace local PBKDF2 accounts with OAuth2/OIDC + MFA before any live pilot.
-- **Regex redaction limits:** Free-text redaction reduces accidental leakage of emails, phones, IDs, and private address markers, but cannot guarantee complete clinical/PII removal.
+- **Single-host SQLite WAL:** Durable SQLite WAL storage safely supports multiple processes sharing one local filesystem (`sessions`, `rate_limits`, `idempotency_keys`, `cases`, `events`), but is **not** a distributed multi-host store; horizontal multi-node deployments require Redis/PostgreSQL.
+- **No built-in TLS or IdP/MFA:** Terminate TLS at a reverse proxy with `RESQNET_COOKIE_SECURE=1` and configure `RESQNET_TRUSTED_PROXIES` outside `127.0.0.1`. Replace local PBKDF2 accounts with OAuth2/OIDC + MFA before any live pilot.
+- **Plaintext callback storage:** `callback` numbers remain stored in plaintext in SQLite so operators can place callbacks; production deployments should enable encryption at rest.
+- **Regex redaction limits:** Free-text redaction is defense-in-depth and can both miss novel phrasing and over-redact unrelated digit runs (e.g., 8+ consecutive digits inside hex IDs).
 - **Not legally certified:** Privacy, telecom, health-data, and emergency-service compliance must be reviewed with qualified stakeholders before any pilot.
+
+**Demo Video / Resource:** https://drive.google.com/file/d/14bK-OctjEsoxEx3Suvml0Lga4A04gnyW/view?usp=sharing

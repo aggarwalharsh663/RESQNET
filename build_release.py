@@ -14,6 +14,7 @@ CHECKSUM = DIST / "resqnet-release.zip.sha256"
 
 INCLUDE_FILES = [
     "server.py",
+    "rotate_password.py",
     "simulate.py",
     "start.bat",
     "README.md",

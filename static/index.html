@@ -186,13 +186,19 @@
 <!-- RESPONDER -->
 <section id="responder" class="tab" role="tabpanel">
   <div class="auth-panel" data-auth-panel="responder"></div>
-  <div id="tasks" class="cards" data-auth-content="responder"></div>
+  <div data-auth-content="responder">
+    <div id="tasks" class="cards"></div>
+    <nav class="pager" id="taskPager" aria-label="Responder tasks pagination"></nav>
+  </div>
 </section>
 
 <!-- FACILITY -->
 <section id="facility" class="tab" role="tabpanel">
   <div class="auth-panel" data-auth-panel="facility"></div>
-  <div id="handoffs" class="cards" data-auth-content="facility"></div>
+  <div data-auth-content="facility">
+    <div id="handoffs" class="cards"></div>
+    <nav class="pager" id="handoffPager" aria-label="Facility handoffs pagination"></nav>
+  </div>
 </section>
 
 <!-- AUDIT -->

@@ -21,10 +21,10 @@
 
 ---
 
-## 1. Test Summary (Actually Executed)
+## Historical Test Summary (At Initial Second Reaudit — 2026-12-20)
 
 - **Command:** `py -m unittest discover -s tests -t .`
-- **Total tests:** **`73`**
+- **Total tests:** **`73`** (historical snapshot; see Addendum below for current verified suite)
 - **Passed:** **`73`**
 - **Failed:** **`0`**
 - **Errors:** **`0`**
@@ -34,6 +34,42 @@
   - `py simulate.py` → **PASS** (`simulate.py OK`)
   - `node --check static/app.js` → **PASS** (`app.js syntax OK`)
   - `py build_release.py` → **PASS** (`dist/resqnet-release.zip`, `72,096` bytes, `23` files, SHA-256 `6d845568a215b172c8ec6eefbc23a394bf009aa35fe556834808528cf5702fec`, zero `.git`/`__pycache__`/`.pyc`/`.env`/`.db` entries)
+
+---
+
+## Post-Reaudit Remediation Addendum & Current Verified Baseline (2026-12-20)
+
+All subsequent findings discovered after the 73-test snapshot have been remediated and verified in the current test suite without rewriting the historical findings above:
+
+| ID | Issue | Remediation | Test Evidence | Status |
+|---|---|---|---|---|
+| **PR-01** | `RESQNET_PASS_*` changes did not rotate persistent DB passwords | Added `password_version` / `credential_source`, drift warnings, `RESQNET_ROTATE_PASSWORDS=1`, standalone `rotate_password.py` CLI, and live session invalidation | `tests/test_password_rotation.py` (8/8 passed) | **Fixed and regression-tested** |
+| **PR-02** | `must_change_password` not enforced server-side | Added centralized `PasswordChangeRequiredError` (`403 code: "password_change_required"`) in `Handler._who()` reading live DB state; updated `static/app.js` | `tests/test_must_change_password.py` (5/5 passed) | **Fixed and regression-tested** |
+| **PR-03** | Idempotency completion not crash-atomic with business actions | Added single-transaction `submit_report_idempotent()` & `act_idempotent()` committing business mutation + completed replay row together | `tests/test_atomic_idempotency.py` (6/6 passed, incl. failure injection & 6-thread race) | **Fixed and regression-tested** |
+| **PR-04** | Generic `"operator"` ownership & hardcoded `"Operator 02"` in UI | Added `owner_account_id`, safe legacy migration (`legacy_unknown` when unattributable), `reassign_owner` action, removed hardcoded UI names | `tests/test_operator_ownership.py` (4/4 passed) | **Fixed and regression-tested** |
+| **PR-05** | Missing closure reason & overly broad escalate/note states | Required `close` & `note` reasons (`1–500` chars, oversized rejected), added centralized `NOTE_ALLOWED_STATES`, updated UI modal/disabling | `tests/test_closure_and_state_policy.py` (4/4 passed) | **Fixed and regression-tested** |
+| **PR-06** | Facility summary reassignment could reset timer without reason | Required reason on facility reassignment, preserved original `facility_summaries` row & `original_summary_sent`, tracked dual `avg_ack_latency_s` / `avg_orig_ack_latency_s` | `tests/test_facility_reassignment.py` (2/2 passed) | **Fixed and regression-tested** |
+| **PR-07** | Plaintext witness tokens in DB & `404`/`403` existence oracle | Stored case-bound `sha256:` token hash + expiry/revocation, migrated legacy tokens, closed oracle (`403` uniform response), expanded `redact_sensitive()` | `tests/test_witness_token_and_privacy.py` (6/6 passed) | **Fixed and regression-tested** |
+| **PR-08** | In-memory single-process `SessionStore` & `RateLimiter` | Replaced with bounded indexed SQLite WAL `sessions` (`MAX_SESSIONS=10,000`, hashed tokens, idle/abs expiry) & `rate_limits` (`MAX_RATE_LIMIT_KEYS=20,000`, fail-closed) + `RESQNET_TRUSTED_PROXIES` | `tests/test_durable_sessions_and_ratelimits.py` (4/4 passed) | **Fixed and regression-tested** |
+| **PR-09** | Responder & facility UI hardcoded `offset=0` with no pagers | Added `#taskPager` & `#handoffPager`, dynamic `taskOffset`/`handoffOffset`, `Page X of Y`, and stale-response sequence guards | `tests/test_responder_facility_pagination.py` (2/2 passed) | **Fixed and regression-tested** |
+
+### Current Verified Test Suite Execution (2026-12-20)
+
+- **Framework:** Python `unittest` (no skipped/excluded modules; all 24 `tests/test_*.py` files discovered)
+- **Command:** `py -m unittest discover -s tests -t .`
+- **Discovered / Executed:** **`140`**
+- **Passed:** **`140`**
+- **Failed / Errors / Skipped:** **`0 / 0 / 0`**
+- **Runtime:** `43.450s`
+- **Additional checks:**
+  - `py simulate.py` → **PASS** (`2/2` completeness, `120.0s` review, `60.0s` ack, `60.0s` orig ack, `24/24` attributed, `1/1` exceptions followed up, `0` silently closed)
+  - `node --check static/app.js` → **PASS** (`app.js syntax: OK`)
+  - `py build_release.py` → **PASS** (`dist/resqnet-release.zip`, `113,150` bytes, `39` files, SHA-256 `ba43fe4528c41b5423ca4f623bf9fc0890fc9363683ac50a818eaf534d591dab`, hygiene check PASSED)
+
+### Remaining Residual Limitations
+- **Requires deployment-level verification:** TLS termination (`RESQNET_COOKIE_SECURE=1`), `RESQNET_TRUSTED_PROXIES` config, database encryption at rest (for `callback` numbers), and external IdP/MFA replacement before any live pilot.
+- **Single-host SQLite WAL:** Multi-node horizontal scaling requires Redis/PostgreSQL.
+- **Regex redaction:** Defense-in-depth only; can miss novel phrasing or over-redact 8+ digit hex substrings (observed in `simulate.py` on a random `SUM-...` ID).
 
 ## 2. Security Summary
 

@@ -102,7 +102,7 @@ class RemediationCoreTests(unittest.TestCase):
         flags1 = [e for e in self.s.events(cid) if e["action"] == "flag_ack_overdue"]
         self.assertEqual(len(flags1), 1)
         # Send second summary to ED-2 -> must receive its own overdue flag!
-        self.s.act(cid, "operator", "op", "send_summary", facility="ED-2")
+        self.s.act(cid, "operator", "op", "send_summary", facility="ED-2", reason="ED-1 did not acknowledge")
         self.clk.t += 301
         self.s.check_timeouts()
         flags2 = [e for e in self.s.events(cid) if e["action"] == "flag_ack_overdue"]

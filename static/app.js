@@ -14,11 +14,12 @@ const FLOW = ["RECEIVED", "UNDER_REVIEW", "COORDINATING", "ASSIGNED", "EN_ROUTE"
 const TYPE = { road_crash: "Road crash", pedestrian_hit: "Pedestrian hit", two_wheeler_crash: "Two-wheeler crash", vehicle_fire: "Vehicle fire", other: "Other" };
 const EXC = ["DECLINED", "STALLED", "UNREACHABLE"];
 
-let CFG = { operators: ["Operator 02"], responders: ["SIM-07", "SIM-03"], facilities: [] };
+let CFG = { operators: [], responders: [], facilities: [] };
 let SESSION = null; // { role, actor, csrf_token, expires_at } in memory only
 let selected = null, selectedVersion = null, witness = null;
 let pickedResponder = "", pickedFacility = "";
-let caseOffset = 0, auditOffset = 0;
+let caseOffset = 0, auditOffset = 0, taskOffset = 0, handoffOffset = 0;
+let respReqSeq = 0, facReqSeq = 0;
 const PAGE_SIZE = 50;
 let lastAuditEvents = [];
 const lastSig = { operator: "", responder: "", facility: "", audit: "", witness: "" };
@@ -98,6 +99,8 @@ async function api(path, { body, idempotencyKey } = {}) {
   if (!r.ok) {
     const err = new Error(j.error || `Request failed (HTTP ${r.status})`);
     err.status = r.status;
+    err.code = j.code || null;
+    err.must_change_password = !!j.must_change_password;
     throw err;
   }
   return j;
@@ -114,17 +117,45 @@ $("#toast").addEventListener("click", () => $("#toast").classList.remove("show")
 
 // ---------------- server-side auth UI
 function actorsForRole(role) {
-  if (role === "operator") return CFG.operators || ["Operator 02"];
+  if (role === "operator") return CFG.operators || [];
   if (role === "responder") return CFG.responders || [];
   if (role === "facility") return CFG.facilities || [];
   return [];
+}
+
+function formatOwner(c) {
+  const o = c && c.owner;
+  if (!o || o === "unassigned") return "Unassigned";
+  if (o === "legacy_unknown" || o === "operator") return "Legacy (unknown operator)";
+  return c.owner_account_id ? `${o} (${c.owner_account_id})` : o;
 }
 
 function renderAuthPanels() {
   document.querySelectorAll("[data-auth-panel]").forEach((panel) => {
     const needRole = panel.dataset.authPanel;
     const isAuthed = SESSION && SESSION.role === needRole;
-    if (isAuthed) {
+    if (isAuthed && SESSION.must_change_password) {
+      panel.innerHTML = `
+        <form class="auth-card" data-pw-change-form="1">
+          <div style="grid-column:1/-1">
+            <b>Password change required</b> for <b>${esc(SESSION.actor)}</b>
+            <span class="bar-meta">(${esc(SESSION.role)} · ${esc(SESSION.account_id || "")})</span>
+            <p class="auth-hint" style="margin:4px 0 0">Access to protected views and APIs is blocked server-side until you set a new strong password (10+ characters, not all digits).</p>
+          </div>
+          <div class="auth-field">
+            <label>Current passcode</label>
+            <input name="current_password" type="password" autocomplete="current-password" required>
+          </div>
+          <div class="auth-field">
+            <label>New passcode</label>
+            <input name="new_password" type="password" autocomplete="new-password" minlength="10" required>
+          </div>
+          <div class="row2" style="width:auto">
+            <button type="submit" class="green">Change password</button>
+            <button type="button" class="small" data-auth-logout="1">Sign out</button>
+          </div>
+        </form>`;
+    } else if (isAuthed) {
       panel.innerHTML = `
         <div class="auth-card signed-in">
           <div>Signed in as <b>${esc(SESSION.actor)}</b> <span class="bar-meta">(${esc(SESSION.role)} · ${esc(SESSION.account_id || "")})</span></div>
@@ -153,7 +184,7 @@ function renderAuthPanels() {
 
   document.querySelectorAll("[data-auth-content]").forEach((el) => {
     const needRole = el.dataset.authContent;
-    el.hidden = !(SESSION && SESSION.role === needRole);
+    el.hidden = !(SESSION && SESSION.role === needRole && !SESSION.must_change_password);
   });
 }
 
@@ -168,7 +199,41 @@ document.addEventListener("submit", async (e) => {
   btn.disabled = true;
   try {
     SESSION = await api("/api/auth/login", { body: { actor, passcode } });
-    toast(`Signed in as ${SESSION.actor}`);
+    toast(SESSION.must_change_password
+      ? `Password change required for ${SESSION.actor}`
+      : `Signed in as ${SESSION.actor}`, !!SESSION.must_change_password);
+    caseOffset = 0;
+    auditOffset = 0;
+    taskOffset = 0;
+    handoffOffset = 0;
+    Object.keys(lastSig).forEach((k) => { lastSig[k] = ""; });
+    renderAuthPanels();
+    refresh(true);
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.addEventListener("submit", async (e) => {
+  const form = e.target.closest("form[data-pw-change-form]");
+  if (!form) return;
+  e.preventDefault();
+  const btn = form.querySelector("button[type='submit']");
+  btn.disabled = true;
+  try {
+    SESSION = await api("/api/auth/change-password", {
+      body: {
+        current_password: form.current_password.value,
+        new_password: form.new_password.value,
+      },
+    });
+    toast("Password updated. Access unlocked.");
+    caseOffset = 0;
+    auditOffset = 0;
+    taskOffset = 0;
+    handoffOffset = 0;
     Object.keys(lastSig).forEach((k) => { lastSig[k] = ""; });
     renderAuthPanels();
     refresh(true);
@@ -192,6 +257,12 @@ document.addEventListener("click", async (e) => {
   SESSION = null;
   selected = null;
   selectedVersion = null;
+  caseOffset = 0;
+  auditOffset = 0;
+  taskOffset = 0;
+  handoffOffset = 0;
+  respReqSeq += 1;
+  facReqSeq += 1;
   Object.keys(lastSig).forEach((k) => { lastSig[k] = ""; });
   renderAuthPanels();
   toast(logoutAll ? "Signed out from all sessions" : "Signed out");
@@ -490,15 +561,18 @@ function renderPager(el, total, offset, limit, hasMore, onMove) {
   }
   const from = total === 0 ? 0 : offset + 1;
   const to = Math.min(total, offset + limit);
+  const pageNum = total === 0 ? 1 : Math.floor(offset / limit) + 1;
+  const totalPages = Math.max(1, Math.ceil(total / limit));
   el.innerHTML = `
-    <span>${from}–${to} of ${total}</span>
+    <span>Page ${pageNum} of ${totalPages} · ${from}–${to} of ${total}${hasMore ? " (more available)" : ""}</span>
     <div class="row2" style="width:auto">
-      <button type="button" class="small" data-page="prev" ${offset === 0 ? "disabled" : ""}>Prev</button>
-      <button type="button" class="small" data-page="next" ${!hasMore ? "disabled" : ""}>Next</button>
+      <button type="button" class="small" data-page="prev" aria-label="Previous page" ${offset === 0 ? "disabled" : ""}>Prev</button>
+      <button type="button" class="small" data-page="next" aria-label="Next page" ${!hasMore ? "disabled" : ""}>Next</button>
     </div>`;
   el.onclick = (e) => {
     const b = e.target.closest("button[data-page]");
     if (!b || b.disabled) return;
+    el.querySelectorAll("button[data-page]").forEach((btn) => { btn.disabled = true; });
     if (b.dataset.page === "prev") onMove(Math.max(0, offset - limit));
     if (b.dataset.page === "next") onMove(offset + limit);
   };
@@ -538,7 +612,7 @@ async function refreshOperator(force = false) {
   $("#caseDetail").innerHTML = `
     <div class="detail-head"><h2>${esc(c.id)}</h2>${pill(s)}</div>
     ${buildStepper(s)}
-    <div class="ownr">Owner: <b>${c.owner === "operator" ? "Operator 02" : esc(c.owner)}</b>${c.escalated ? " · escalated to approved fallback" : ""} <span class="bar-meta">· v${esc(c.version)}</span></div>
+    <div class="ownr">Owner: <b>${esc(formatOwner(c))}</b>${c.escalated ? " · escalated to approved fallback" : ""} <span class="bar-meta">· v${esc(c.version)}</span></div>
     ${EXC.includes(s) ? `<div class="alert">Exception: ${esc(LABEL[s])}. Escalate with a reason before re-sending a STALLED or DECLINED task, or cancel with a reason.</div>` : ""}
     ${c.possible_duplicates.length && ["RECEIVED", "UNDER_REVIEW"].includes(s) ? `<div class="alert">Possible duplicate of ${esc(c.possible_duplicates.join(", "))}. A human decides before merging.</div>` : ""}
     ${kv("Location", `${c.lat.toFixed(4)}, ${c.lon.toFixed(4)} (±${esc(c.accuracy_m)} m)`)}
@@ -562,11 +636,11 @@ async function refreshOperator(force = false) {
       <button type="button" data-case-id="${esc(c.id)}" data-version="${esc(c.version)}" data-action="send_summary" ${!["EN_ROUTE", "ARRIVED"].includes(s) ? "disabled" : ""}>Send facility summary</button>
     </div></div>
     <div class="group"><h4>Exceptions</h4><div class="steps">
-      <button type="button" data-case-id="${esc(c.id)}" data-version="${esc(c.version)}" data-action="escalate" data-title="Escalate case" data-prompt="Escalate: reason and fallback contacted?" class="red">Escalate</button>
+      <button type="button" data-case-id="${esc(c.id)}" data-version="${esc(c.version)}" data-action="escalate" data-title="Escalate case" data-prompt="Escalate: reason and fallback contacted?" class="red" ${!["COORDINATING", "ASSIGNED", "EN_ROUTE", "ARRIVED", "DECLINED", "UNREACHABLE", "STALLED"].includes(s) ? "disabled" : ""}>Escalate</button>
       <button type="button" data-case-id="${esc(c.id)}" data-version="${esc(c.version)}" data-action="mark_unreachable" data-title="Caller unreachable" data-prompt="Why is the caller unreachable?" ${!["RECEIVED", "UNDER_REVIEW"].includes(s) ? "disabled" : ""}>Caller unreachable</button>
       ${others.length ? `<button type="button" data-case-id="${esc(c.id)}" data-version="${esc(c.version)}" data-action="merge_into" data-targets="${esc(others.map((o) => o.id).join(","))}" ${!["RECEIVED", "UNDER_REVIEW"].includes(s) ? "disabled" : ""}>Merge duplicate</button>` : ""}
       <button type="button" data-case-id="${esc(c.id)}" data-version="${esc(c.version)}" data-action="cancel" data-title="Cancel case" data-prompt="Reason for cancelling?" ${["CLOSED", "CANCELLED", "ACKNOWLEDGED"].includes(s) ? "disabled" : ""}>Cancel</button>
-      <button type="button" data-case-id="${esc(c.id)}" data-version="${esc(c.version)}" data-action="close" ${s !== "ACKNOWLEDGED" ? "disabled" : ""}>Close case</button>
+      <button type="button" data-case-id="${esc(c.id)}" data-version="${esc(c.version)}" data-action="close" data-title="Close case" data-prompt="Closure reason (required):" ${s !== "ACKNOWLEDGED" ? "disabled" : ""}>Close case</button>
     </div></div>`;
 
   $("#caseTimeline").innerHTML = `<h3>Case timeline</h3>` + ev.map((e, i) =>
@@ -580,9 +654,17 @@ async function refreshOperator(force = false) {
 // ---------------- responder
 async function refreshResponder(force = false) {
   if (!SESSION || SESSION.role !== "responder") return;
-  const page = await api(`/api/tasks?limit=${PAGE_SIZE}&offset=0&sort=created_desc`);
+  const mySeq = ++respReqSeq;
+  const myActor = SESSION.actor;
+  const page = await api(`/api/tasks?limit=${PAGE_SIZE}&offset=${taskOffset}&sort=created_desc`);
+  // Discard stale responses arriving after account switch or newer page request.
+  if (mySeq !== respReqSeq || !SESSION || SESSION.role !== "responder" || SESSION.actor !== myActor) return;
+  if (page.total > 0 && taskOffset >= page.total) {
+    taskOffset = Math.max(0, Math.floor((page.total - 1) / PAGE_SIZE) * PAGE_SIZE);
+    return refreshResponder(true);
+  }
   const tasks = page.items || [];
-  const sig = JSON.stringify({ actor: SESSION.actor, page });
+  const sig = JSON.stringify({ actor: SESSION.actor, offset: taskOffset, page });
   if (!force && sig === lastSig.responder) return;
   lastSig.responder = sig;
 
@@ -604,14 +686,26 @@ async function refreshResponder(force = false) {
       <p class="note">Every update is tied to your role, the incident ID and a timestamp. If you go quiet, the case returns to the operator.</p>
     </div>`
   ).join("") || `<div class="empty-state"><p class="muted">No tasks for this responder.</p></div>`;
+  renderPager($("#taskPager"), page.total, page.offset, page.limit, page.has_more, (nextOff) => {
+    taskOffset = nextOff;
+    refresh(true);
+  });
 }
 
 // ---------------- facility
 async function refreshFacility(force = false) {
   if (!SESSION || SESSION.role !== "facility") return;
-  const page = await api(`/api/handoffs?limit=${PAGE_SIZE}&offset=0&sort=created_desc`);
+  const mySeq = ++facReqSeq;
+  const myActor = SESSION.actor;
+  const page = await api(`/api/handoffs?limit=${PAGE_SIZE}&offset=${handoffOffset}&sort=created_desc`);
+  // Discard stale responses arriving after account switch or newer page request.
+  if (mySeq !== facReqSeq || !SESSION || SESSION.role !== "facility" || SESSION.actor !== myActor) return;
+  if (page.total > 0 && handoffOffset >= page.total) {
+    handoffOffset = Math.max(0, Math.floor((page.total - 1) / PAGE_SIZE) * PAGE_SIZE);
+    return refreshFacility(true);
+  }
   const hs = page.items || [];
-  const sig = JSON.stringify({ actor: SESSION.actor, page });
+  const sig = JSON.stringify({ actor: SESSION.actor, offset: handoffOffset, page });
   if (!force && sig === lastSig.facility) return;
   lastSig.facility = sig;
 
@@ -630,6 +724,10 @@ async function refreshFacility(force = false) {
       <p class="note">Acknowledgement means the summary was received. Not that a patient has arrived, been assessed or accepted for treatment. The caller's phone number is not shared and free-text contact details are redacted server-side.</p>
     </div>`
   ).join("") || `<div class="empty-state"><p class="muted">No summaries sent to this facility yet.</p></div>`;
+  renderPager($("#handoffPager"), page.total, page.offset, page.limit, page.has_more, (nextOff) => {
+    handoffOffset = nextOff;
+    refresh(true);
+  });
 }
 
 // ---------------- audit
@@ -706,6 +804,9 @@ async function refreshAudit(force = false) {
 // ---------------- loop & init
 async function refresh(force = false) {
   const tab = document.querySelector(".tab.on").id;
+  if (SESSION && SESSION.must_change_password && tab !== "witness") {
+    return;
+  }
   try {
     if (tab === "witness") await refreshWitness(!force);
     if (tab === "operator") await refreshOperator(force);
@@ -716,6 +817,10 @@ async function refresh(force = false) {
     if (e.status === 401) {
       SESSION = null;
       renderAuthPanels();
+    } else if (e.status === 403 && e.code === "password_change_required") {
+      if (SESSION) SESSION.must_change_password = true;
+      renderAuthPanels();
+      if (force) toast(e.message, true);
     } else if (force) {
       toast(e.message, true);
     }

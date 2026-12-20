@@ -65,7 +65,9 @@ class CoreSecurityAndEdgeTests(unittest.TestCase):
         c = self.s.get(cid)
         self.assertEqual(len(c["landmark"]), 120)
         self.assertEqual(len(c["context"]), 280)
-        self.s.act(cid, "operator", "op", "cancel", reason="R" * 1000)
+        with self.assertRaises(RuleError):
+            self.s.act(cid, "operator", "op", "cancel", reason="R" * 1000)
+        self.s.act(cid, "operator", "op", "cancel", reason="R" * 500)
         ev = self.s.events(cid)[-1]
         self.assertEqual(len(ev["reason"]), 500)
 
@@ -217,7 +219,10 @@ class HttpApiSecurityTests(unittest.TestCase):
         # Acknowledge & close
         status, _, _ = self._req("POST", f"/api/cases/{cid}/actions", body={"action": "acknowledge"}, headers=fac)
         self.assertEqual(status, 200)
-        status, _, _ = self._req("POST", f"/api/cases/{cid}/actions", body={"action": "close"}, headers=op)
+        status, _, _ = self._req(
+            "POST", f"/api/cases/{cid}/actions",
+            body={"action": "close", "reason": "hospital acknowledged receipt"}, headers=op,
+        )
         self.assertEqual(status, 200)
 
     def test_ip_rate_limit_enforced_429(self):

@@ -52,9 +52,26 @@ TRANSITIONS = {
 NOTES = {
     ("verify_callback", "operator"), ("confirm_location", "operator"), ("check_duplicates", "operator"),
     ("escalate", "operator"), ("send_summary", "operator"), ("merge_into", "operator"),
-    ("note", "operator"), ("position_update", "responder"), ("flag_ack_overdue", "system"), ("flag_stale", "system"),
+    ("note", "operator"), ("reassign_owner", "operator"), ("position_update", "responder"),
+    ("flag_ack_overdue", "system"), ("flag_stale", "system"),
 }
-REASON_REQUIRED = {"decline", "unable", "cancel", "mark_unreachable", "escalate", "merge_into", "stall"}
+REASON_REQUIRED = {
+    "close", "note", "decline", "unable", "cancel",
+    "mark_unreachable", "escalate", "merge_into", "reassign_owner", "stall",
+}
+NOTE_ALLOWED_STATES = {
+    "verify_callback": {UNDER_REVIEW},
+    "confirm_location": {UNDER_REVIEW},
+    "check_duplicates": {UNDER_REVIEW},
+    "escalate": {COORDINATING, ASSIGNED, EN_ROUTE, ARRIVED, DECLINED, UNREACHABLE, STALLED},
+    "send_summary": {EN_ROUTE, ARRIVED},
+    "merge_into": {RECEIVED, UNDER_REVIEW},
+    "note": set(MAIN_PATH) | EXCEPTIONS,
+    "reassign_owner": set(MAIN_PATH) | EXCEPTIONS,
+    "position_update": {ASSIGNED, EN_ROUTE},
+    "flag_ack_overdue": {ARRIVED},
+    "flag_stale": {ASSIGNED, EN_ROUTE},
+}
 
 DEFAULT_TIMEOUTS = {"accept": 180, "stale": 600, "ack": 300}
 PHONE_RE = re.compile(r"^\+91[6-9]\d{9}$")
@@ -64,8 +81,15 @@ ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
 REDACT_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 REDACT_PAN_RE = re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b", re.IGNORECASE)
 REDACT_AADHAAR_RE = re.compile(r"\b\d{4}[\s\-]?\d{4}[\s\-]?\d{4}\b")
+MAX_SESSIONS = 10_000
+MAX_RATE_LIMIT_KEYS = 20_000
+WITNESS_TOKEN_TTL_S = 7 * 24 * 3600  # 7 days default bearer token lifetime
 REDACT_PHONE_RE = re.compile(r"(?:(?:\+|00)\d{1,3}[\s\-.]?)?(?:\(?\d{2,5}\)?[\s\-.]?){2,}\d{2,5}")
-REDACT_ADDR_RE = re.compile(r"\b(?:flat|house|door|apt|apartment|plot|villa)\s*(?:no\.?|#)?\s*[A-Za-z0-9\-/]+\b", re.IGNORECASE)
+REDACT_LABEL_PHONE_RE = re.compile(
+    r"\b(?:call(?:\s+me)?|callback|contact|phone|mob(?:ile)?|whatsapp|tel)\b[:\s\-]*(?:at\s+)?[+\d][\d\s\-.()]{6,}\d",
+    re.IGNORECASE,
+)
+REDACT_ADDR_RE = re.compile(r"\b(?:flat|house|door|apt|apartment|plot|villa|street|road|lane|block|sector)\s*(?:no\.?|#)?\s*[A-Za-z0-9\-/]+\b", re.IGNORECASE)
 
 MAX_LANDMARK_LEN = 120
 MAX_CONTEXT_LEN = 280
@@ -141,13 +165,31 @@ def mask_phone(phone):
     return "****"
 
 
+def hash_session_token(token):
+    """Domain-separated SHA-256 digest so raw session tokens are never stored in SQLite."""
+    return "sha256:" + hashlib.sha256(f"resqnet-session-v1:{token}".encode("utf-8")).hexdigest()
+
+
+def hash_witness_token(token, case_id):
+    """Domain-separated SHA-256 digest binding a witness bearer token to its specific case_id."""
+    material = f"resqnet-witness-v1:{case_id}:{token}".encode("utf-8")
+    return "sha256:" + hashlib.sha256(material).hexdigest()
+
+
+_DUMMY_WITNESS_HASH = hash_witness_token("invalid-dummy-token", "RQ-0000")
+
+
 def redact_sensitive(text):
-    """Unicode-normalized redaction of emails, phone numbers, IDs, and private address markers."""
+    """Unicode-normalized redaction of emails, phone numbers, IDs, callback labels, and private address markers.
+
+    Defense-in-depth safeguard only; primary privacy control is role-based field allowlisting.
+    """
     s = unicodedata.normalize("NFKC", str(text or ""))
     s = ZERO_WIDTH_RE.sub("", s)
     s = REDACT_EMAIL_RE.sub("[redacted-email]", s)
     s = REDACT_PAN_RE.sub("[redacted-id]", s)
     s = REDACT_AADHAAR_RE.sub("[redacted-id]", s)
+    s = REDACT_LABEL_PHONE_RE.sub("[redacted-phone]", s)
     # Redact phone-like sequences with >= 8 digits
     def _mask_phone_match(m):
         digits = sum(ch.isdigit() for ch in m.group(0))
@@ -238,6 +280,8 @@ CREATE TABLE IF NOT EXISTS accounts (
   role TEXT NOT NULL,
   actor TEXT NOT NULL UNIQUE,
   password_hash TEXT NOT NULL,
+  password_version INTEGER NOT NULL DEFAULT 1,
+  credential_source TEXT NOT NULL DEFAULT 'provisioned',
   must_change_password INTEGER NOT NULL DEFAULT 0,
   failed_attempts INTEGER NOT NULL DEFAULT 0,
   locked_until REAL NOT NULL DEFAULT 0,
@@ -262,6 +306,7 @@ CREATE TABLE IF NOT EXISTS cases (
   created REAL NOT NULL,
   state TEXT NOT NULL,
   owner TEXT NOT NULL,
+  owner_account_id TEXT NOT NULL DEFAULT '',
   version INTEGER NOT NULL DEFAULT 1,
   lat REAL NOT NULL,
   lon REAL NOT NULL,
@@ -272,6 +317,8 @@ CREATE TABLE IF NOT EXISTS cases (
   context TEXT DEFAULT '',
   media_consent INTEGER DEFAULT 0,
   witness_token TEXT NOT NULL,
+  witness_token_expires_at REAL,
+  witness_token_revoked INTEGER NOT NULL DEFAULT 0,
   callback_verified INTEGER DEFAULT 0,
   location_confirmed INTEGER DEFAULT 0,
   duplicates_checked INTEGER DEFAULT 0,
@@ -301,11 +348,15 @@ CREATE TABLE IF NOT EXISTS facility_summaries (
   summary_id TEXT PRIMARY KEY,
   case_id TEXT NOT NULL,
   facility TEXT NOT NULL,
+  previous_facility TEXT DEFAULT '',
+  reassignment_reason TEXT DEFAULT '',
+  original_summary_sent REAL,
   sent_at REAL NOT NULL,
   sent_seq INTEGER,
   acknowledged_at REAL,
   acknowledged_by TEXT,
-  ack_latency_s REAL
+  ack_latency_s REAL,
+  orig_ack_latency_s REAL
 );
 CREATE INDEX IF NOT EXISTS idx_facility_summaries_case ON facility_summaries(case_id, sent_at DESC, sent_seq DESC);
 CREATE INDEX IF NOT EXISTS idx_cases_callback_created ON cases(callback, created);
@@ -316,6 +367,31 @@ CREATE INDEX IF NOT EXISTS idx_cases_facility_created ON cases(facility, created
 CREATE INDEX IF NOT EXISTS idx_events_case_seq ON events(case_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_case_action_ts ON events(case_id, action, ts);
 CREATE INDEX IF NOT EXISTS idx_events_action_case_seq ON events(action, case_id, seq);
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  password_version INTEGER,
+  must_change_password INTEGER NOT NULL DEFAULT 0,
+  csrf TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  last_seen_at REAL NOT NULL,
+  idle_expires_at REAL NOT NULL,
+  expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_account ON sessions(account_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at, idle_expires_at);
+CREATE TABLE IF NOT EXISTS rate_limits (
+  bucket TEXT NOT NULL,
+  key TEXT NOT NULL,
+  window_start REAL NOT NULL,
+  window_s REAL NOT NULL,
+  count INTEGER NOT NULL,
+  expires_at REAL NOT NULL,
+  PRIMARY KEY (bucket, key)
+);
+CREATE INDEX IF NOT EXISTS idx_rate_limits_expires ON rate_limits(expires_at);
 CREATE TRIGGER IF NOT EXISTS trg_events_no_update
 BEFORE UPDATE ON events
 BEGIN
@@ -373,11 +449,67 @@ class Store:
             self.db.execute("ALTER TABLE cases ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
         if "acknowledged_dups" not in case_cols:
             self.db.execute("ALTER TABLE cases ADD COLUMN acknowledged_dups TEXT DEFAULT ''")
+        if "owner_account_id" not in case_cols:
+            self.db.execute("ALTER TABLE cases ADD COLUMN owner_account_id TEXT NOT NULL DEFAULT ''")
+        if "witness_token_expires_at" not in case_cols:
+            self.db.execute("ALTER TABLE cases ADD COLUMN witness_token_expires_at REAL")
+        if "witness_token_revoked" not in case_cols:
+            self.db.execute("ALTER TABLE cases ADD COLUMN witness_token_revoked INTEGER NOT NULL DEFAULT 0")
+        # Migrate any legacy plaintext witness tokens to case-bound SHA-256 digests in place.
+        plain_toks = self.db.execute(
+            "SELECT id, witness_token FROM cases WHERE witness_token NOT LIKE 'sha256:%'"
+        ).fetchall()
+        for pt_id, pt_val in plain_toks:
+            if pt_val:
+                self.db.execute(
+                    "UPDATE cases SET witness_token=? WHERE id=?",
+                    (hash_witness_token(pt_val, pt_id), pt_id),
+                )
+        # Safely migrate legacy generic 'operator' ownership without altering historical audit events.
+        legacy_rows = self.db.execute("SELECT id FROM cases WHERE owner='operator'").fetchall()
+        for lrow in legacy_rows:
+            cid = lrow[0]
+            ev = self.db.execute(
+                "SELECT actor FROM events WHERE case_id=? AND role='operator'"
+                " AND actor IS NOT NULL AND actor != '' AND actor != 'operator'"
+                " ORDER BY seq ASC LIMIT 1",
+                (cid,),
+            ).fetchone()
+            if ev:
+                ev_actor = ev[0]
+                acct = self.db.execute(
+                    "SELECT account_id FROM accounts WHERE actor=? AND role='operator'",
+                    (ev_actor,),
+                ).fetchone()
+                acct_id = acct[0] if acct else ""
+                self.db.execute(
+                    "UPDATE cases SET owner=?, owner_account_id=? WHERE id=? AND owner='operator'",
+                    (ev_actor, acct_id, cid),
+                )
+            else:
+                self.db.execute(
+                    "UPDATE cases SET owner='legacy_unknown', owner_account_id='' WHERE id=? AND owner='operator'",
+                    (cid,),
+                )
         ev_cols = {r[1] for r in self.db.execute("PRAGMA table_info(events)")}
         if "event_id" not in ev_cols:
             self.db.execute("ALTER TABLE events ADD COLUMN event_id TEXT")
         if "correlation_id" not in ev_cols:
             self.db.execute("ALTER TABLE events ADD COLUMN correlation_id TEXT DEFAULT ''")
+        acct_cols = {r[1] for r in self.db.execute("PRAGMA table_info(accounts)")}
+        if "password_version" not in acct_cols:
+            self.db.execute("ALTER TABLE accounts ADD COLUMN password_version INTEGER NOT NULL DEFAULT 1")
+        if "credential_source" not in acct_cols:
+            self.db.execute("ALTER TABLE accounts ADD COLUMN credential_source TEXT NOT NULL DEFAULT 'provisioned'")
+        fs_cols = {r[1] for r in self.db.execute("PRAGMA table_info(facility_summaries)")}
+        if "previous_facility" not in fs_cols:
+            self.db.execute("ALTER TABLE facility_summaries ADD COLUMN previous_facility TEXT DEFAULT ''")
+        if "reassignment_reason" not in fs_cols:
+            self.db.execute("ALTER TABLE facility_summaries ADD COLUMN reassignment_reason TEXT DEFAULT ''")
+        if "original_summary_sent" not in fs_cols:
+            self.db.execute("ALTER TABLE facility_summaries ADD COLUMN original_summary_sent REAL")
+        if "orig_ack_latency_s" not in fs_cols:
+            self.db.execute("ALTER TABLE facility_summaries ADD COLUMN orig_ack_latency_s REAL")
 
     def close(self):
         with self.lock:
@@ -416,11 +548,78 @@ class Store:
     def get_account(self, account_id):
         with self.lock:
             row = self.db.execute(
-                "SELECT account_id, role, actor, must_change_password, active, password_updated_at"
+                "SELECT account_id, role, actor, password_version, credential_source,"
+                " must_change_password, active, password_updated_at"
                 " FROM accounts WHERE account_id=?",
                 (account_id,),
             ).fetchone()
             return dict(row) if row else None
+
+    def get_account_password_version(self, account_id):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT password_version, active FROM accounts WHERE account_id=?",
+                (account_id,),
+            ).fetchone()
+            if not row or not row["active"]:
+                return None
+            return int(row["password_version"])
+
+    def get_account_auth_state(self, account_id):
+        """Return authoritative live auth state for session enforcement, or None if missing/disabled."""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT password_version, must_change_password, active FROM accounts WHERE account_id=?",
+                (account_id,),
+            ).fetchone()
+            if not row or not row["active"]:
+                return None
+            return {
+                "password_version": int(row["password_version"]),
+                "must_change_password": bool(row["must_change_password"]),
+            }
+
+    def account_password_matches(self, account_id, password):
+        """Return True if password matches stored hash without exposing either value."""
+        with self.lock:
+            row = self.db.execute(
+                "SELECT password_hash FROM accounts WHERE account_id=?",
+                (account_id,),
+            ).fetchone()
+            if not row:
+                return False
+            return verify_password(str(password or ""), row["password_hash"])
+
+    def rotate_account_password(self, account_id, new_password, actor="admin-cli",
+                                source="admin_rotated", must_change_password=False):
+        """Atomically rotate an existing account's password, bump password_version, and audit without secrets."""
+        validate_password_strength(new_password)
+        now = self.clock()
+        new_hash = hash_password(new_password)
+        with self.lock:
+            with self._tx():
+                row = self.db.execute(
+                    "SELECT account_id, password_hash, password_version, active FROM accounts WHERE account_id=?",
+                    (account_id,),
+                ).fetchone()
+                if not row:
+                    raise NotFoundError(f"No account {account_id}")
+                if not row["active"]:
+                    raise ForbiddenError("Account is disabled")
+                if verify_password(new_password, row["password_hash"]):
+                    raise RuleError("New password must differ from current password")
+                new_ver = int(row["password_version"]) + 1
+                self.db.execute(
+                    "UPDATE accounts SET password_hash=?, password_version=?, credential_source=?,"
+                    " must_change_password=?, failed_attempts=0, locked_until=0, password_updated_at=?"
+                    " WHERE account_id=?",
+                    (new_hash, new_ver, str(source)[:40], int(bool(must_change_password)), now, account_id),
+                )
+                self._event(
+                    "SYSTEM", "system", str(actor)[:64], "password_rotated",
+                    "", "", f"account={account_id}; source={source}; version={new_ver}",
+                )
+                return new_ver
 
     def authenticate_account(self, actor, password):
         """Authenticate an individual account strictly by unique actor + password.
@@ -434,7 +633,7 @@ class Store:
         now = self.clock()
         with self.lock:
             row = self.db.execute(
-                "SELECT account_id, role, actor, password_hash, must_change_password,"
+                "SELECT account_id, role, actor, password_hash, password_version, must_change_password,"
                 " failed_attempts, locked_until, active FROM accounts WHERE actor=?",
                 (actor.strip(),),
             ).fetchone()
@@ -462,6 +661,7 @@ class Store:
                 "account_id": row["account_id"],
                 "role": row["role"],
                 "actor": row["actor"],
+                "password_version": int(row["password_version"]),
                 "must_change_password": bool(row["must_change_password"]),
             }
 
@@ -472,18 +672,25 @@ class Store:
             raise RuleError("New password must differ from current password")
         with self.lock:
             row = self.db.execute(
-                "SELECT account_id, password_hash, active FROM accounts WHERE account_id=?",
+                "SELECT account_id, actor, password_hash, password_version, active FROM accounts WHERE account_id=?",
                 (account_id,),
             ).fetchone()
             if not row or not row["active"] or not verify_password(str(current_password or ""), row["password_hash"]):
                 raise ForbiddenError("Current password is incorrect")
             new_hash = hash_password(new_password)
+            new_ver = int(row["password_version"]) + 1
             with self._tx():
                 self.db.execute(
-                    "UPDATE accounts SET password_hash=?, must_change_password=0, failed_attempts=0,"
-                    " locked_until=0, password_updated_at=? WHERE account_id=?",
-                    (new_hash, self.clock(), account_id),
+                    "UPDATE accounts SET password_hash=?, password_version=?, credential_source='user_changed',"
+                    " must_change_password=0, failed_attempts=0, locked_until=0, password_updated_at=?"
+                    " WHERE account_id=?",
+                    (new_hash, new_ver, self.clock(), account_id),
                 )
+                self._event(
+                    "SYSTEM", "system", str(row["actor"])[:64], "password_changed",
+                    "", "", f"account={account_id}; source=user_changed; version={new_ver}",
+                )
+            return new_ver
 
     # ------------------------------------------------------------ idempotency (DB-backed)
     def reserve_idempotency(self, scope, owner_id, idem_key, fingerprint, ttl_s=300):
@@ -538,10 +745,207 @@ class Store:
                     (scope, owner_id, idem_key),
                 )
 
+    def _check_or_replay_idempotency_in_tx(self, scope, owner_id, idem_key, fingerprint, now):
+        """Inside an open transaction, prune expired keys and either replay a completed match or return None."""
+        self.db.execute("DELETE FROM idempotency_keys WHERE expires_at <= ?", (now,))
+        row = self.db.execute(
+            "SELECT fingerprint, status, response_code, response_json"
+            " FROM idempotency_keys WHERE scope=? AND owner_id=? AND idem_key=?",
+            (scope, owner_id, idem_key),
+        ).fetchone()
+        if row is not None:
+            if not secrets.compare_digest(row["fingerprint"], fingerprint):
+                raise ConflictError("Idempotency-Key was already used with a different request payload")
+            if row["status"] != "completed":
+                raise ConflictError("A request with this Idempotency-Key is already in progress")
+            return row["response_code"], json.loads(row["response_json"])
+        return None
+
+    def _store_completed_idempotency_in_tx(self, scope, owner_id, idem_key, fingerprint,
+                                           response_code, response_obj, now, ttl_s):
+        """Inside the same transaction as the business action, persist the sanitized completed replay record."""
+        safe = dict(response_obj) if isinstance(response_obj, dict) else response_obj
+        if isinstance(safe, dict):
+            safe.pop("token", None)
+            safe.pop("witness_token", None)
+        payload = json.dumps(safe, allow_nan=False, default=str)
+        self.db.execute(
+            "INSERT INTO idempotency_keys("
+            "scope,owner_id,idem_key,fingerprint,status,response_code,response_json,created_at,expires_at)"
+            " VALUES(?,?,?,?,'completed',?,?,?,?)",
+            (scope, owner_id, idem_key, fingerprint, int(response_code), payload, now, now + ttl_s),
+        )
+
     def reset_idempotency(self):
         with self.lock:
             with self._tx():
                 self.db.execute("DELETE FROM idempotency_keys")
+
+    # ------------------------------------------------------------ durable bounded sessions
+    def create_session(self, account_id, role, actor, ttl_s=3600, idle_ttl_s=1800,
+                       password_version=None, must_change_password=False, max_sessions=MAX_SESSIONS):
+        """Create a CSPRNG session storing only its SHA-256 digest, with idle + absolute expiry."""
+        now = self.clock()
+        token = secrets.token_urlsafe(32)
+        csrf_token = secrets.token_urlsafe(24)
+        token_hash = hash_session_token(token)
+        abs_exp = now + float(ttl_s)
+        idle_exp = min(abs_exp, now + float(idle_ttl_s))
+        with self.lock:
+            with self._tx():
+                self.db.execute(
+                    "DELETE FROM sessions WHERE expires_at <= ? OR idle_expires_at <= ?",
+                    (now, now),
+                )
+                cnt = self.db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+                if cnt >= max_sessions:
+                    overflow = cnt - max_sessions + 1
+                    self.db.execute(
+                        "DELETE FROM sessions WHERE token_hash IN ("
+                        "  SELECT token_hash FROM sessions ORDER BY last_seen_at ASC LIMIT ?"
+                        ")",
+                        (overflow,),
+                    )
+                self.db.execute(
+                    "INSERT INTO sessions("
+                    "token_hash,account_id,role,actor,password_version,must_change_password,"
+                    "csrf,created_at,last_seen_at,idle_expires_at,expires_at)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (token_hash, account_id, role, actor, password_version,
+                     int(bool(must_change_password)), csrf_token, now, now, idle_exp, abs_exp),
+                )
+        return {
+            "token": token,
+            "account_id": account_id,
+            "role": role,
+            "actor": actor,
+            "password_version": password_version,
+            "must_change_password": bool(must_change_password),
+            "csrf": csrf_token,
+            "created_at": now,
+            "last_seen_at": now,
+            "idle_expires_at": idle_exp,
+            "expires_at": abs_exp,
+        }
+
+    def lookup_session(self, token, idle_ttl_s=1800):
+        """O(1) indexed session lookup enforcing both idle and absolute expiry."""
+        if not token or not isinstance(token, str):
+            return None
+        now = self.clock()
+        token_hash = hash_session_token(token)
+        with self.lock:
+            row = self.db.execute(
+                "SELECT token_hash, account_id, role, actor, password_version, must_change_password,"
+                " csrf, created_at, last_seen_at, idle_expires_at, expires_at"
+                " FROM sessions WHERE token_hash=?",
+                (token_hash,),
+            ).fetchone()
+            if row is None:
+                return None
+            if row["expires_at"] <= now or row["idle_expires_at"] <= now:
+                with self._tx():
+                    self.db.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash,))
+                return None
+            new_idle = min(float(row["expires_at"]), now + float(idle_ttl_s))
+            with self._tx():
+                self.db.execute(
+                    "UPDATE sessions SET last_seen_at=?, idle_expires_at=? WHERE token_hash=?",
+                    (now, new_idle, token_hash),
+                )
+            return {
+                "token": token,
+                "account_id": row["account_id"],
+                "role": row["role"],
+                "actor": row["actor"],
+                "password_version": row["password_version"],
+                "must_change_password": bool(row["must_change_password"]),
+                "csrf": row["csrf"],
+                "created_at": row["created_at"],
+                "last_seen_at": now,
+                "idle_expires_at": new_idle,
+                "expires_at": row["expires_at"],
+            }
+
+    def revoke_session(self, token):
+        if not token or not isinstance(token, str):
+            return
+        token_hash = hash_session_token(token)
+        with self.lock:
+            with self._tx():
+                self.db.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash,))
+
+    def revoke_account_sessions(self, account_id):
+        if not account_id:
+            return 0
+        with self.lock:
+            with self._tx():
+                res = self.db.execute("DELETE FROM sessions WHERE account_id=?", (account_id,))
+                return res.rowcount
+
+    def reset_sessions(self):
+        with self.lock:
+            with self._tx():
+                self.db.execute("DELETE FROM sessions")
+
+    # ------------------------------------------------------------ durable bounded rate limiter
+    def check_rate_limit(self, bucket, key, limit, window_s=60, max_keys=MAX_RATE_LIMIT_KEYS):
+        """O(1) indexed, bounded, multi-process-safe rate limit check backed by SQLite."""
+        now = self.clock()
+        win_s = float(window_s)
+        lim = int(limit)
+        b = str(bucket)[:64]
+        k = str(key)[:128]
+        with self.lock:
+            try:
+                with self._tx():
+                    row = self.db.execute(
+                        "SELECT window_start, window_s, count, expires_at"
+                        " FROM rate_limits WHERE bucket=? AND key=?",
+                        (b, k),
+                    ).fetchone()
+                    if row is not None and row["expires_at"] > now:
+                        if int(row["count"]) >= lim:
+                            retry_after = max(1, int(row["expires_at"] - now))
+                            raise RateLimitError(f"Too many requests. Please wait {retry_after}s and try again.")
+                        self.db.execute(
+                            "UPDATE rate_limits SET count = count + 1 WHERE bucket=? AND key=?",
+                            (b, k),
+                        )
+                        return
+                    # New or expired window: prune expired rows only when near capacity
+                    if row is None:
+                        cnt = self.db.execute("SELECT COUNT(*) FROM rate_limits").fetchone()[0]
+                        if cnt >= max_keys:
+                            self.db.execute("DELETE FROM rate_limits WHERE expires_at <= ?", (now,))
+                            cnt2 = self.db.execute("SELECT COUNT(*) FROM rate_limits").fetchone()[0]
+                            if cnt2 >= max_keys:
+                                overflow = cnt2 - max_keys + 1
+                                self.db.execute(
+                                    "DELETE FROM rate_limits WHERE (bucket, key) IN ("
+                                    "  SELECT bucket, key FROM rate_limits ORDER BY expires_at ASC LIMIT ?"
+                                    ")",
+                                    (overflow,),
+                                )
+                    exp = now + win_s
+                    self.db.execute(
+                        "INSERT INTO rate_limits(bucket,key,window_start,window_s,count,expires_at)"
+                        " VALUES(?,?,?,?,1,?)"
+                        " ON CONFLICT(bucket, key) DO UPDATE SET"
+                        " window_start=excluded.window_start, window_s=excluded.window_s,"
+                        " count=1, expires_at=excluded.expires_at",
+                        (b, k, now, win_s, exp),
+                    )
+            except RateLimitError:
+                raise
+            except sqlite3.Error as exc:
+                # Fail closed on rate-limit store errors so abuse protection is never silently bypassed.
+                raise RateLimitError("Rate-limit service temporarily unavailable") from exc
+
+    def reset_rate_limits(self):
+        with self.lock:
+            with self._tx():
+                self.db.execute("DELETE FROM rate_limits")
 
     # ------------------------------------------------------------ transaction helper
     def _tx(self):
@@ -641,8 +1045,26 @@ class Store:
 
     # ------------------------------------------------------------ witness
     def submit_report(self, lat, lon, accuracy_m, callback, incident_type,
-                      landmark="", context="", media_consent=False, correlation_id=""):
+                      landmark="", context="", media_consent=False, correlation_id="",
+                      owner_actor=None, owner_account_id=""):
         """Witness report. Only location, callback and type are required."""
+        _, (code, payload) = self.submit_report_idempotent(
+            lat, lon, accuracy_m, callback, incident_type,
+            landmark=landmark, context=context, media_consent=media_consent,
+            correlation_id=correlation_id, idempotency=None,
+            owner_actor=owner_actor, owner_account_id=owner_account_id,
+        )
+        return payload["id"], payload["token"]
+
+    def submit_report_idempotent(self, lat, lon, accuracy_m, callback, incident_type,
+                                 landmark="", context="", media_consent=False,
+                                 correlation_id="", idempotency=None,
+                                 owner_actor=None, owner_account_id=""):
+        """Atomically execute report creation and completed idempotency record in a single transaction.
+
+        idempotency: optional tuple (scope, owner_id, idem_key, fingerprint, ttl_s).
+        Returns ("replay", (status_code, sanitized_dict)) or ("executed", (201, {"id": cid, "token": token})).
+        """
         with self.lock:
             errors = []
             try:
@@ -675,6 +1097,11 @@ class Store:
             since = now - 600
 
             with self._tx():
+                if idempotency is not None:
+                    scope, owner_id, idem_key, fingerprint, ttl_s = idempotency
+                    replay = self._check_or_replay_idempotency_in_tx(scope, owner_id, idem_key, fingerprint, now)
+                    if replay is not None:
+                        return "replay", replay
                 n = self.db.execute(
                     "SELECT COUNT(*) FROM cases WHERE callback=? AND created>?",
                     (callback, since),
@@ -683,24 +1110,55 @@ class Store:
                     raise RateLimitError("Too many reports from this number. Please call 112 directly.")
                 cid = self._next_id()
                 token = secrets.token_urlsafe(24)
+                token_hash = hash_witness_token(token, cid)
+                token_exp = now + WITNESS_TOKEN_TTL_S
+                init_owner = str(owner_actor).strip() if owner_actor else "unassigned"
+                init_owner_id = str(owner_account_id or "").strip() if owner_actor else ""
                 self.db.execute(
-                    "INSERT INTO cases(id,created,state,owner,version,lat,lon,accuracy_m,landmark,callback,"
-                    "incident_type,context,media_consent,witness_token,last_update)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (cid, now, RECEIVED, "operator", 1, lat, lon, acc, clean_landmark, callback,
-                     incident_type, clean_context, consent, token, now),
+                    "INSERT INTO cases(id,created,state,owner,owner_account_id,version,lat,lon,accuracy_m,landmark,callback,"
+                    "incident_type,context,media_consent,witness_token,witness_token_expires_at,witness_token_revoked,last_update)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (cid, now, RECEIVED, init_owner, init_owner_id, 1, lat, lon, acc, clean_landmark, callback,
+                     incident_type, clean_context, consent, token_hash, token_exp, 0, now),
                 )
                 self._event(cid, "witness", "witness-app", "submit", "", RECEIVED, correlation_id=correlation_id)
-            return cid, token
+                if idempotency is not None:
+                    scope, owner_id, idem_key, fingerprint, ttl_s = idempotency
+                    self._store_completed_idempotency_in_tx(
+                        scope, owner_id, idem_key, fingerprint, 201, {"id": cid}, now, ttl_s
+                    )
+            return "executed", (201, {"id": cid, "token": token})
+
+    def revoke_witness_token(self, cid):
+        """Revoke the witness bearer token for a case so it can no longer be used."""
+        with self.lock:
+            with self._tx():
+                res = self.db.execute(
+                    "UPDATE cases SET witness_token_revoked=1 WHERE id=?",
+                    (cid,),
+                )
+                return res.rowcount == 1
 
     def witness_view(self, cid, token):
+        """Oracle-free, constant-time witness status check binding token hash to case_id, expiry, and revocation."""
         with self.lock:
-            c = self.get(cid)
-            if not isinstance(token, str) or not secrets.compare_digest(c["witness_token"], token):
+            row = self.db.execute(
+                "SELECT id, state, witness_token, witness_token_expires_at, witness_token_revoked"
+                " FROM cases WHERE id=?",
+                (cid,),
+            ).fetchone()
+            candidate_hash = hash_witness_token(token, cid) if isinstance(token, str) and token else ""
+            stored_hash = row["witness_token"] if row else _DUMMY_WITNESS_HASH
+            match = secrets.compare_digest(stored_hash, candidate_hash)
+            now = self.clock()
+            expired = bool(row and row["witness_token_expires_at"] is not None and now >= row["witness_token_expires_at"])
+            revoked = bool(row and row["witness_token_revoked"])
+            if not row or not match or expired or revoked:
+                # Always return identical 403 error regardless of whether cid exists (no existence oracle).
                 raise ForbiddenError("Not authorised for this case")
             return {
-                "id": c["id"],
-                "state": c["state"],
+                "id": row["id"],
+                "state": row["state"],
                 "message": "If anyone is in immediate danger, call 112 now. Do not wait for this app.",
             }
 
@@ -718,10 +1176,31 @@ class Store:
         ).fetchone()
         return esc is not None
 
-    def act(self, cid, role, actor, action, reason="", expected_version=None, correlation_id="", **kw):
+    def act(self, cid, role, actor, action, reason="", expected_version=None,
+            correlation_id="", owner_account_id="", **kw):
+        _, (_, case_obj) = self.act_idempotent(
+            cid, role, actor, action, reason=reason, expected_version=expected_version,
+            correlation_id=correlation_id, idempotency=None,
+            owner_account_id=owner_account_id, **kw,
+        )
+        return case_obj
+
+    def act_idempotent(self, cid, role, actor, action, reason="", expected_version=None,
+                       correlation_id="", idempotency=None, owner_account_id="", **kw):
+        """Atomically execute a case action/note and persist the completed idempotency record in one transaction.
+
+        idempotency: optional tuple (scope, owner_id, idem_key, fingerprint, ttl_s).
+        Returns ("replay", (status_code, sanitized_dict)) or ("executed", (200, case_dict)).
+        """
         with self.lock:
             self.check_timeouts()
+            now = self.clock()
             with self._tx():
+                if idempotency is not None:
+                    scope, owner_id, idem_key, fingerprint, ttl_s = idempotency
+                    replay = self._check_or_replay_idempotency_in_tx(scope, owner_id, idem_key, fingerprint, now)
+                    if replay is not None:
+                        return "replay", replay
                 row = self.db.execute("SELECT * FROM cases WHERE id=?", (cid,)).fetchone()
                 if not row:
                     raise NotFoundError(f"No case {cid}")
@@ -735,7 +1214,10 @@ class Store:
                         raise ConflictError("Case was updated by another action. Please refresh and try again.")
                 if role not in ROLES:
                     raise RuleError("Unknown role")
-                reason = str(reason or "").strip()[:MAX_REASON_LEN]
+                raw_reason = "" if reason is None else str(reason)
+                reason = raw_reason.strip()
+                if len(reason) > MAX_REASON_LEN:
+                    raise RuleError(f"Reason must be at most {MAX_REASON_LEN} characters")
                 if action in REASON_REQUIRED and not reason:
                     raise RuleError(f"'{action}' needs a reason")
                 if role == "responder" and c["responder"] != actor:
@@ -745,7 +1227,15 @@ class Store:
                 frm = c["state"]
                 if (action, role) in NOTES:
                     self._note(c, role, actor, action, reason, correlation_id=correlation_id, **kw)
-                    return self.get(cid)
+                    result = self.get(cid)
+                    if idempotency is not None:
+                        scope, owner_id, idem_key, fingerprint, ttl_s = idempotency
+                        safe = dict(result)
+                        safe.pop("witness_token", None)
+                        self._store_completed_idempotency_in_tx(
+                            scope, owner_id, idem_key, fingerprint, 200, safe, now, ttl_s
+                        )
+                    return "executed", (200, result)
                 if (action, role) not in TRANSITIONS:
                     raise RuleError(f"Role '{role}' cannot '{action}'")
                 allowed, to = TRANSITIONS[(action, role)]
@@ -753,6 +1243,12 @@ class Store:
                     raise RuleError(f"Cannot '{action}' while case is {frm}")
 
                 updates = {"state": to, "last_update": self.clock(), "version": c["version"] + 1}
+
+                # Bind real authenticated operator identity when claiming/handling a case.
+                if role == "operator":
+                    if action == "start_review" or c.get("owner") in ("", "unassigned", "legacy_unknown", "operator"):
+                        updates["owner"] = actor
+                        updates["owner_account_id"] = str(owner_account_id or "").strip()
 
                 if action == "approve":
                     missing = [
@@ -800,7 +1296,7 @@ class Store:
                     req_sum_id = str(kw.get("summary_id") or "").strip()
                     if req_sum_id:
                         srow = self.db.execute(
-                            "SELECT summary_id, case_id, facility, sent_at, acknowledged_at"
+                            "SELECT summary_id, case_id, facility, sent_at, original_summary_sent, acknowledged_at"
                             " FROM facility_summaries WHERE summary_id=?",
                             (req_sum_id,),
                         ).fetchone()
@@ -811,7 +1307,7 @@ class Store:
                     else:
                         # Bind deterministically to the most recent unacknowledged summary for this case & facility.
                         srow = self.db.execute(
-                            "SELECT summary_id, case_id, facility, sent_at, acknowledged_at"
+                            "SELECT summary_id, case_id, facility, sent_at, original_summary_sent, acknowledged_at"
                             " FROM facility_summaries"
                             " WHERE case_id=? AND facility=? AND acknowledged_at IS NULL"
                             " ORDER BY sent_seq DESC, sent_at DESC LIMIT 1",
@@ -819,17 +1315,21 @@ class Store:
                         ).fetchone()
                     if srow is not None:
                         latency = max(0.0, now - float(srow["sent_at"]))
+                        orig_ts = srow["original_summary_sent"] if srow["original_summary_sent"] is not None else srow["sent_at"]
+                        orig_latency = max(0.0, now - float(orig_ts))
                         self.db.execute(
-                            "UPDATE facility_summaries SET acknowledged_at=?, acknowledged_by=?, ack_latency_s=?"
+                            "UPDATE facility_summaries SET acknowledged_at=?, acknowledged_by=?,"
+                            " ack_latency_s=?, orig_ack_latency_s=?"
                             " WHERE summary_id=? AND acknowledged_at IS NULL",
-                            (now, actor, latency, srow["summary_id"]),
+                            (now, actor, latency, orig_latency, srow["summary_id"]),
                         )
                         reason = f"{srow['summary_id']} ({round(latency, 1)}s)" + (f" · {reason}" if reason else "")
 
-                if action in ("decline", "unable"):
-                    updates["owner"] = "operator"
-                if to in EXCEPTIONS:
-                    updates["owner"] = "operator"
+                if action in ("decline", "unable") or to in EXCEPTIONS:
+                    # Preserve the named owning operator instead of overwriting with generic 'operator'.
+                    if not c.get("owner") or c.get("owner") == "operator":
+                        updates["owner"] = "legacy_unknown"
+                        updates["owner_account_id"] = ""
 
                 sets = ",".join(f"{k}=?" for k in updates)
                 self.db.execute(f"UPDATE cases SET {sets} WHERE id=?", (*updates.values(), cid))
@@ -838,12 +1338,23 @@ class Store:
                     reason or str(kw.get("responder", "")),
                     correlation_id=correlation_id,
                 )
-            return self.get(cid)
+                result = self.get(cid)
+                if idempotency is not None:
+                    scope, owner_id, idem_key, fingerprint, ttl_s = idempotency
+                    safe = dict(result)
+                    safe.pop("witness_token", None)
+                    self._store_completed_idempotency_in_tx(
+                        scope, owner_id, idem_key, fingerprint, 200, safe, now, ttl_s
+                    )
+            return "executed", (200, result)
 
     def _note(self, c, role, actor, action, reason, correlation_id="", **kw):
         cid, st = c["id"], c["state"]
         if st in TERMINAL:
             raise RuleError("Case is closed")
+        allowed_states = NOTE_ALLOWED_STATES.get(action)
+        if allowed_states is not None and st not in allowed_states:
+            raise RuleError(f"Cannot '{action}' while case is {st}")
         upd = {}
         if action in ("verify_callback", "confirm_location", "check_duplicates"):
             if st != UNDER_REVIEW:
@@ -868,6 +1379,20 @@ class Store:
             if st not in (ASSIGNED, EN_ROUTE):
                 raise RuleError("Position updates are for an active task")
             reason = reason or "still en route"
+        elif action == "reassign_owner":
+            target = str(kw.get("target") or "").strip()
+            if not target:
+                raise RuleError("Choose a target operator account")
+            trow = self.db.execute(
+                "SELECT account_id, actor FROM accounts WHERE role='operator' AND active=1"
+                " AND (account_id=? OR actor=?)",
+                (target, target),
+            ).fetchone()
+            if not trow:
+                raise NotFoundError(f"Unknown or inactive operator '{target}'")
+            prev_owner = c.get("owner") or "unassigned"
+            upd.update(owner=trow["actor"], owner_account_id=trow["account_id"])
+            reason = f"{prev_owner} -> {trow['actor']} ({trow['account_id']}): {reason}"
         elif action == "escalate":
             upd["escalated"] = 1
         elif action == "send_summary":
@@ -876,17 +1401,32 @@ class Store:
             if not kw.get("facility"):
                 raise RuleError("Choose a facility")
             now = self.clock()
-            fac = str(kw["facility"])
+            fac = str(kw["facility"]).strip()
+            prev_fac = str(c.get("facility") or "").strip()
+            reassign_reason = ""
+            if prev_fac and prev_fac != fac:
+                if not reason:
+                    raise RuleError("Reassigning a facility summary requires a reason")
+                reassign_reason = reason
+            # Preserve the original summary delivery timestamp across reassignments.
+            first_row = self.db.execute(
+                "SELECT MIN(sent_at) FROM facility_summaries WHERE case_id=?", (cid,)
+            ).fetchone()
+            orig_sent = float(first_row[0]) if first_row and first_row[0] is not None else now
             summary_id = f"SUM-{secrets.token_hex(6)}"
             upd.update(facility=fac, summary_sent=now)
-            base_reason = reason or fac
-            reason = f"{summary_id} · {base_reason}"
-            self._event(cid, role, actor, action, st, st, reason, correlation_id=correlation_id)
+            if reassign_reason:
+                ev_reason = f"{summary_id} · reassigned {prev_fac} -> {fac}: {reassign_reason}"
+            else:
+                ev_reason = f"{summary_id} · {reason or fac}"
+            self._event(cid, role, actor, action, st, st, ev_reason, correlation_id=correlation_id)
             sent_seq = self.db.execute("SELECT last_insert_rowid()").fetchone()[0]
             self.db.execute(
-                "INSERT INTO facility_summaries(summary_id,case_id,facility,sent_at,sent_seq)"
-                " VALUES(?,?,?,?,?)",
-                (summary_id, cid, fac, now, sent_seq),
+                "INSERT INTO facility_summaries("
+                "summary_id,case_id,facility,previous_facility,reassignment_reason,"
+                "original_summary_sent,sent_at,sent_seq)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                (summary_id, cid, fac, prev_fac if reassign_reason else "", reassign_reason, orig_sent, now, sent_seq),
             )
             reason = None
         elif action == "merge_into":
@@ -992,7 +1532,7 @@ class Store:
                         return False
                     reason = f"no responder accepted within {t['accept']}s"
                     res = self.db.execute(
-                        "UPDATE cases SET state=?, owner='operator', last_update=?, version=version+1"
+                        "UPDATE cases SET state=?, last_update=?, version=version+1"
                         " WHERE id=? AND state=? AND version=? AND task_sent=?",
                         (STALLED, now, cid, COORDINATING, expected_version, expected_ts),
                     )
@@ -1003,7 +1543,7 @@ class Store:
                         return False
                     reason = f"no responder update for {t['stale']}s"
                     res = self.db.execute(
-                        "UPDATE cases SET state=?, owner='operator', last_update=?, version=version+1"
+                        "UPDATE cases SET state=?, last_update=?, version=version+1"
                         " WHERE id=? AND state=? AND version=? AND last_update=?",
                         (STALLED, now, cid, expected_state, expected_version, expected_ts),
                     )
@@ -1170,6 +1710,14 @@ class Store:
                 case_params,
             ).fetchone()
             avg_ack = round(ack_row[0], 1) if ack_row and ack_row[0] is not None else None
+
+            orig_ack_row = self.db.execute(
+                "SELECT AVG(fs.orig_ack_latency_s) FROM facility_summaries fs"
+                " JOIN cases c ON c.id = fs.case_id"
+                f"{' WHERE c.created >= ? AND' if since_ts is not None else ' WHERE'} fs.orig_ack_latency_s IS NOT NULL",
+                case_params,
+            ).fetchone()
+            avg_orig_ack = round(orig_ack_row[0], 1) if orig_ack_row and orig_ack_row[0] is not None else None
             if avg_ack is None:
                 # Legacy fallback for event-only records without facility_summaries rows:
                 # pair each acknowledge with the LATEST preceding send_summary (never MIN).
@@ -1239,6 +1787,7 @@ class Store:
                 "report_completeness": f"{complete}/{total_cases}",
                 "avg_review_latency_s": avg_review,
                 "avg_ack_latency_s": avg_ack,
+                "avg_orig_ack_latency_s": avg_orig_ack,
                 "attributed_events": f"{attributed}/{total_events}",
                 "exceptions_followed_up": f"{handled}/{exc_total}",
                 "exception_notes_only": notes_only,
@@ -1256,6 +1805,7 @@ class Store:
                     "created": c["created"],
                     "state": c["state"],
                     "owner": c["owner"],
+                    "owner_account_id": c.get("owner_account_id", ""),
                     "version": c["version"],
                     "lat": round(c["lat"], 3),
                     "lon": round(c["lon"], 3),

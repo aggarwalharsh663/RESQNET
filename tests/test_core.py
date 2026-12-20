@@ -33,7 +33,7 @@ class CoreTests(unittest.TestCase):
         s.act(c, "operator", "op", "send_summary", facility="ED")
         s.act(c, "facility", "ED", "acknowledge")
         self.assertEqual(s.get(c)["state"], "ACKNOWLEDGED")
-        s.act(c, "operator", "op", "close")
+        s.act(c, "operator", "op", "close", reason="hospital acknowledged receipt")
         self.assertEqual(s.get(c)["state"], "CLOSED")
 
     def test_required_fields_validated(self):
@@ -66,7 +66,7 @@ class CoreTests(unittest.TestCase):
         self.s.check_timeouts()
         c = self.s.get(self.cid)
         self.assertEqual(c["state"], "STALLED")
-        self.assertEqual(c["owner"], "operator")
+        self.assertEqual(c["owner"], "op")
         # operator must escalate with a reason before re-sending from STALLED; nothing closed silently
         self.s.act(self.cid, "operator", "op", "escalate", reason="no acceptance; approved fallback notified")
         self.s.act(self.cid, "operator", "op", "send_task", responder="SIM-03", reason="reassigned to SIM-03")
@@ -79,7 +79,7 @@ class CoreTests(unittest.TestCase):
             self.s.act(self.cid, "responder", "SIM-07", "decline")
         self.s.act(self.cid, "responder", "SIM-07", "decline", reason="vehicle breakdown")
         c = self.s.get(self.cid)
-        self.assertEqual((c["state"], c["owner"]), ("DECLINED", "operator"))
+        self.assertEqual((c["state"], c["owner"]), ("DECLINED", "op"))
 
     def test_facility_ack_overdue_is_flagged_not_closed(self):
         s, c = self.s, self.cid

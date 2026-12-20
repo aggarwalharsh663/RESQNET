@@ -34,7 +34,7 @@ class AckLatencyTests(unittest.TestCase):
         self.s.act(cid, "operator", "Operator 02", "send_summary", facility="ED-A")
         # 540 s (9 min) later, second summary sent to ED-B
         self.clk.t += 540
-        self.s.act(cid, "operator", "Operator 02", "send_summary", facility="ED-B")
+        self.s.act(cid, "operator", "Operator 02", "send_summary", facility="ED-B", reason="ED-A at capacity")
         # 60 s after second summary (600 s after first!), ED-B acknowledges
         self.clk.t += 60
         self.s.act(cid, "facility", "ED-B", "acknowledge")

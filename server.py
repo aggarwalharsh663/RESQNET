@@ -49,33 +49,54 @@ ACCOUNT_SPECS = [
 ]
 ACTOR_TO_ACCOUNT_ID = {actor: aid for aid, _, actor, _ in ACCOUNT_SPECS}
 IS_PRODUCTION = os.environ.get("RESQNET_ENV", "development").strip().lower() == "production"
+ROTATE_FROM_ENV = os.environ.get("RESQNET_ROTATE_PASSWORDS", "").strip() == "1"
 
 SESSION_COOKIE = "resqnet_session"
 SESSION_TTL_S = int(os.environ.get("RESQNET_SESSION_TTL_S", "3600"))
+SESSION_IDLE_TTL_S = int(os.environ.get("RESQNET_SESSION_IDLE_TTL_S", "1800"))
 COOKIE_SECURE = os.environ.get("RESQNET_COOKIE_SECURE", "").strip() == "1"
+TRUSTED_PROXIES = {
+    x.strip() for x in os.environ.get("RESQNET_TRUSTED_PROXIES", "").split(",") if x.strip()
+}
 
 store = Store(DB_PATH, timeouts=TIMEOUTS)
+_PASSWORD_DRIFT_WARNINGS = []
 
 
-def provision_default_accounts(target_store=None, production=None):
-    """Provision individual accounts from env vars.
+def provision_default_accounts(target_store=None, production=None, rotate_from_env=None, active_sessions=None):
+    """Provision individual accounts from env vars without silently overwriting existing credentials.
 
-    In production mode (RESQNET_ENV=production), NO default or ephemeral accounts are
-    auto-created when env credentials are absent.
+    - In production mode (RESQNET_ENV=production), NO default/ephemeral accounts are auto-created.
+    - When an account already exists and its RESQNET_PASS_* env var differs from the stored hash:
+      * If rotate_from_env is False (default): retain the existing password and emit a secret-free warning.
+      * If rotate_from_env is True (RESQNET_ROTATE_PASSWORDS=1): explicitly rotate the password,
+        bump password_version, record a secret-free audit entry, and revoke all existing sessions.
     """
     st = target_store or store
     is_prod = IS_PRODUCTION if production is None else bool(production)
+    do_rotate = ROTATE_FROM_ENV if rotate_from_env is None else bool(rotate_from_env)
+    sess_store = active_sessions
     generated = []
+    warnings = []
     for account_id, role, actor, env_var in ACCOUNT_SPECS:
         env_pw = os.environ.get(env_var, "").strip()
+        existing = st.get_account(account_id)
         if env_pw:
-            st.provision_account(account_id, role, actor, env_pw, overwrite_password=False)
-        elif not is_prod:
-            existing = st.get_account(account_id)
             if existing is None:
-                pw = secrets.token_urlsafe(14)
-                st.provision_account(account_id, role, actor, pw, overwrite_password=False)
-                generated.append((actor, role, env_var, pw))
+                st.provision_account(account_id, role, actor, env_pw, overwrite_password=False)
+            elif not st.account_password_matches(account_id, env_pw):
+                if do_rotate:
+                    st.rotate_account_password(account_id, env_pw, actor="env-rotation", source="env_rotated")
+                    if sess_store is not None:
+                        sess_store.revoke_account(account_id)
+                else:
+                    warnings.append((account_id, env_var))
+        elif not is_prod and existing is None:
+            pw = secrets.token_urlsafe(14)
+            st.provision_account(account_id, role, actor, pw, overwrite_password=False)
+            generated.append((actor, role, env_var, pw))
+    if target_store is None:
+        _PASSWORD_DRIFT_WARNINGS[:] = warnings
     return generated
 
 
@@ -110,6 +131,10 @@ class AuthError(PermissionError):
     """Missing, invalid, expired, or revoked credentials (maps to HTTP 401)."""
 
 
+class PasswordChangeRequiredError(PermissionError):
+    """Account must complete a mandatory password change before accessing protected routes (HTTP 403)."""
+
+
 class PayloadTooLargeError(RuleError):
     """Request body exceeds MAX_BODY_BYTES (maps to HTTP 413)."""
 
@@ -119,107 +144,60 @@ class UnsupportedMediaTypeError(RuleError):
 
 
 class RateLimiter:
-    """Thread-safe in-memory sliding-window rate limiter keyed by (bucket, client_ip)."""
+    """Bounded, indexed, multi-process-safe rate limiter backed by SQLite."""
 
-    def __init__(self, clock=time.time):
-        self.clock = clock
-        self._hits = {}
-        self._lock = threading.Lock()
+    def __init__(self, store_ref=None, clock=None):
+        self._store_ref = store_ref
+        self._clock = clock
+
+    def _st(self):
+        return self._store_ref if self._store_ref is not None else store
 
     def check(self, bucket, key, limit, window_s=60):
-        now = self.clock()
-        cutoff = now - window_s
-        k = (bucket, key)
-        with self._lock:
-            q = self._hits.get(k)
-            if q is None:
-                q = deque()
-                self._hits[k] = q
-            while q and q[0] <= cutoff:
-                q.popleft()
-            if len(q) >= limit:
-                retry_after = max(1, int(window_s - (now - q[0])))
-                raise RateLimitError(f"Too many requests. Please wait {retry_after}s and try again.")
-            q.append(now)
+        return self._st().check_rate_limit(bucket, key, limit, window_s=window_s)
 
     def reset(self):
-        with self._lock:
-            self._hits.clear()
+        self._st().reset_rate_limits()
 
 
 class SessionStore:
-    """Thread-safe server-side session store with TTL expiration and revocation."""
+    """Durable, bounded, multi-process-safe session store backed by SQLite (hashed tokens + idle/abs expiry)."""
 
-    def __init__(self, clock=time.time, ttl_s=SESSION_TTL_S):
-        self.clock = clock
+    def __init__(self, store_ref=None, clock=None, ttl_s=SESSION_TTL_S, idle_ttl_s=SESSION_IDLE_TTL_S):
+        self._store_ref = store_ref
+        self._clock = clock
         self.ttl_s = ttl_s
-        self._sessions = {}
-        self._lock = threading.Lock()
+        self.idle_ttl_s = idle_ttl_s
 
-    def issue(self, role, actor, ttl_s=None, account_id=None):
-        now = self.clock()
-        token = secrets.token_urlsafe(32)
-        csrf_token = secrets.token_urlsafe(24)
-        exp = now + (self.ttl_s if ttl_s is None else ttl_s)
+    def _st(self):
+        return self._store_ref if self._store_ref is not None else store
+
+    def issue(self, role, actor, ttl_s=None, account_id=None, password_version=None, must_change_password=False):
         aid = account_id or ACTOR_TO_ACCOUNT_ID.get(actor) or f"{role}:{actor}"
-        rec = {
-            "token": token,
-            "account_id": aid,
-            "role": role,
-            "actor": actor,
-            "csrf": csrf_token,
-            "created_at": now,
-            "expires_at": exp,
-        }
-        with self._lock:
-            self._prune(now)
-            self._sessions[token] = rec
-        return dict(rec)
+        ttl = self.ttl_s if ttl_s is None else ttl_s
+        idle = min(ttl, self.idle_ttl_s)
+        return self._st().create_session(
+            account_id=aid,
+            role=role,
+            actor=actor,
+            ttl_s=ttl,
+            idle_ttl_s=idle,
+            password_version=password_version,
+            must_change_password=must_change_password,
+        )
 
     def lookup(self, token):
-        if not token or not isinstance(token, str):
-            return None
-        now = self.clock()
-        with self._lock:
-            found = None
-            for k, rec in self._sessions.items():
-                if secrets.compare_digest(token, k):
-                    found = rec
-            if found is None:
-                return None
-            if found["expires_at"] <= now:
-                self._sessions.pop(found["token"], None)
-                return None
-            return dict(found)
+        return self._st().lookup_session(token, idle_ttl_s=self.idle_ttl_s)
 
     def revoke(self, token):
-        if not token:
-            return
-        with self._lock:
-            for k in list(self._sessions.keys()):
-                if secrets.compare_digest(token, k):
-                    self._sessions.pop(k, None)
+        self._st().revoke_session(token)
 
     def revoke_account(self, account_id):
         """Revoke all active sessions belonging to a specific account."""
-        if not account_id:
-            return 0
-        removed = 0
-        with self._lock:
-            for k, rec in list(self._sessions.items()):
-                if rec.get("account_id") == account_id:
-                    self._sessions.pop(k, None)
-                    removed += 1
-        return removed
+        return self._st().revoke_account_sessions(account_id)
 
     def reset(self):
-        with self._lock:
-            self._sessions.clear()
-
-    def _prune(self, now):
-        expired = [k for k, v in self._sessions.items() if v["expires_at"] <= now]
-        for k in expired:
-            self._sessions.pop(k, None)
+        self._st().reset_sessions()
 
 
 class IdempotencyCache:
@@ -234,9 +212,19 @@ sessions = SessionStore()
 idempotency = IdempotencyCache()
 
 
-def issue_session(role, actor, ttl_s=None, account_id=None):
+def issue_session(role, actor, ttl_s=None, account_id=None, password_version=None, must_change_password=None):
     """Helper to mint a valid server-side session (used by login and tests)."""
-    return sessions.issue(role, actor, ttl_s=ttl_s, account_id=account_id)
+    aid = account_id or ACTOR_TO_ACCOUNT_ID.get(actor) or f"{role}:{actor}"
+    auth_state = store.get_account_auth_state(aid)
+    if password_version is None and auth_state is not None:
+        password_version = auth_state["password_version"]
+    if must_change_password is None:
+        must_change_password = auth_state["must_change_password"] if auth_state is not None else False
+    return sessions.issue(
+        role, actor, ttl_s=ttl_s, account_id=aid,
+        password_version=password_version,
+        must_change_password=must_change_password,
+    )
 
 
 def _check_json_depth(obj, depth=0):
@@ -321,8 +309,18 @@ class Handler(BaseHTTPRequestHandler):
         self._write_body(body)
 
     def _client_ip(self):
-        # Never trust arbitrary client-supplied X-Forwarded-For headers.
-        return self.client_address[0] if self.client_address else "unknown"
+        peer = self.client_address[0] if self.client_address else "unknown"
+        # Only parse X-Forwarded-For when the direct peer is in TRUSTED_PROXIES.
+        if peer in TRUSTED_PROXIES:
+            xff = self.headers.get("X-Forwarded-For") or ""
+            if xff:
+                parts = [p.strip() for p in xff.split(",") if p.strip()]
+                for ip in reversed(parts):
+                    if ip not in TRUSTED_PROXIES:
+                        return ip
+                if parts:
+                    return parts[0]
+        return peer
 
     def _check_origin(self):
         origin = (self.headers.get("Origin") or "").strip()
@@ -356,7 +354,7 @@ class Handler(BaseHTTPRequestHandler):
                 return morsel.value.strip(), "cookie"
         return None, "none"
 
-    def _who(self, need=None, require_csrf=False):
+    def _who(self, need=None, require_csrf=False, allow_password_change_required=False):
         tok, source = self._extract_token()
         if source in ("none", "bearer_malformed", "cookie_malformed") or not tok:
             limiter.check("auth_fail", self._client_ip(), limit=30, window_s=60)
@@ -365,11 +363,22 @@ class Handler(BaseHTTPRequestHandler):
         if sess is None:
             limiter.check("auth_fail", self._client_ip(), limit=30, window_s=60)
             raise AuthError("Session expired or invalid")
+        # Read authoritative live account state so CLI rotations, disables, and forced changes apply immediately.
+        auth_state = store.get_account_auth_state(sess["account_id"])
+        if sess.get("password_version") is not None:
+            if auth_state is None or auth_state["password_version"] != sess["password_version"]:
+                sessions.revoke(tok)
+                raise AuthError("Session expired or invalid")
+        must_change = bool(auth_state["must_change_password"]) if auth_state is not None else bool(sess.get("must_change_password"))
+        sess["must_change_password"] = must_change
         # Require CSRF header on state-changing cookie-authenticated requests
         if require_csrf and source == "cookie":
             csrf = (self.headers.get("X-CSRF-Token") or "").strip()
             if not csrf or not secrets.compare_digest(csrf, sess["csrf"]):
                 raise PermissionError("Invalid or missing CSRF token")
+        # Server-enforced mandatory password-change gate across all protected routes.
+        if must_change and not allow_password_change_required:
+            raise PasswordChangeRequiredError("Password change required before accessing this resource")
         if need and sess["role"] not in need:
             raise PermissionError(f"This view is for: {', '.join(sorted(need))}")
         return sess
@@ -434,6 +443,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(429, {"error": str(e)}, {"Retry-After": "60"})
         except AuthError as e:
             self._json(401, {"error": str(e)})
+        except PasswordChangeRequiredError as e:
+            self._json(403, {"error": str(e), "code": "password_change_required", "must_change_password": True})
         except PermissionError as e:
             self._json(403, {"error": str(e)})
         except NotFoundError as e:
@@ -518,11 +529,12 @@ class Handler(BaseHTTPRequestHandler):
             })
 
         if p == "/api/auth/session":
-            sess = self._who()
+            sess = self._who(allow_password_change_required=True)
             return self._json(200, {
                 "account_id": sess["account_id"],
                 "role": sess["role"],
                 "actor": sess["actor"],
+                "must_change_password": bool(sess.get("must_change_password")),
                 "csrf_token": sess["csrf"],
                 "expires_at": sess["expires_at"],
             })
@@ -553,6 +565,8 @@ class Handler(BaseHTTPRequestHandler):
             for c in store.all_cases(limit=limit, offset=offset, state=state, sort=sort):
                 c = dict(c)
                 c.pop("witness_token", None)
+                c.pop("witness_token_expires_at", None)
+                c.pop("witness_token_revoked", None)
                 if c["state"] in ("CLOSED", "CANCELLED"):
                     c["possible_duplicates"] = []
                 else:
@@ -679,7 +693,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise AuthError("Invalid credentials")
             if claimed_role and claimed_role != acct["role"]:
                 raise AuthError("Invalid credentials")
-            sess = sessions.issue(acct["role"], acct["actor"], account_id=acct["account_id"])
+            sess = sessions.issue(
+                acct["role"], acct["actor"],
+                account_id=acct["account_id"],
+                password_version=acct["password_version"],
+                must_change_password=acct["must_change_password"],
+            )
             cookie = f"{SESSION_COOKIE}={sess['token']}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_S}"
             if COOKIE_SECURE:
                 cookie += "; Secure"
@@ -689,6 +708,7 @@ class Handler(BaseHTTPRequestHandler):
                     "account_id": sess["account_id"],
                     "role": sess["role"],
                     "actor": sess["actor"],
+                    "must_change_password": bool(acct["must_change_password"]),
                     "csrf_token": sess["csrf"],
                     "expires_at": sess["expires_at"],
                 },
@@ -710,7 +730,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True}, extra_headers={"Set-Cookie": cookie})
 
         if p == "/api/auth/logout-all":
-            sess = self._who(require_csrf=True)
+            sess = self._who(require_csrf=True, allow_password_change_required=True)
             revoked = sessions.revoke_account(sess["account_id"])
             cookie = f"{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
             if COOKIE_SECURE:
@@ -718,16 +738,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "revoked": revoked}, extra_headers={"Set-Cookie": cookie})
 
         if p == "/api/auth/change-password":
-            sess = self._who(require_csrf=True)
+            sess = self._who(require_csrf=True, allow_password_change_required=True)
             limiter.check("auth_change_pw", ip, limit=10, window_s=60)
             self._reject_unexpected(b, ALLOWED_CHANGE_PASSWORD_FIELDS, "/api/auth/change-password")
-            store.change_password(
+            new_ver = store.change_password(
                 sess["account_id"],
                 str(b.get("current_password") or ""),
                 str(b.get("new_password") or ""),
             )
             sessions.revoke_account(sess["account_id"])
-            new_sess = sessions.issue(sess["role"], sess["actor"], account_id=sess["account_id"])
+            new_sess = sessions.issue(
+                sess["role"], sess["actor"],
+                account_id=sess["account_id"],
+                password_version=new_ver,
+                must_change_password=False,
+            )
             cookie = f"{SESSION_COOKIE}={new_sess['token']}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_S}"
             if COOKIE_SECURE:
                 cookie += "; Secure"
@@ -738,6 +763,7 @@ class Handler(BaseHTTPRequestHandler):
                     "account_id": new_sess["account_id"],
                     "role": new_sess["role"],
                     "actor": new_sess["actor"],
+                    "must_change_password": False,
                     "csrf_token": new_sess["csrf"],
                     "expires_at": new_sess["expires_at"],
                 },
@@ -759,72 +785,68 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/reports":
             limiter.check("submit_report", ip, limit=30, window_s=60)
             self._reject_unexpected(b, ALLOWED_REPORT_FIELDS, "/api/reports")
+            # Derive owning operator strictly from verified server session (never client body).
+            owner_actor = None
+            owner_account_id = ""
+            tok, _ = self._extract_token()
+            if tok:
+                sess = sessions.lookup(tok)
+                if sess and sess.get("role") == "operator":
+                    auth_state = store.get_account_auth_state(sess["account_id"])
+                    if auth_state and auth_state["password_version"] == sess.get("password_version") and not auth_state["must_change_password"]:
+                        owner_actor = sess["actor"]
+                        owner_account_id = sess["account_id"]
+            idem = None
             if idem_key:
                 if not IDEM_KEY_RE.match(idem_key):
                     raise RuleError("Invalid Idempotency-Key format")
-                owner_id = "anon:" + hashlib.sha256(f"ip:{ip}".encode("utf-8")).hexdigest()[:24]
+                owner_id = owner_account_id or ("anon:" + hashlib.sha256(f"ip:{ip}".encode("utf-8")).hexdigest()[:24])
                 fp = request_fingerprint({"op": "submit_report", "body": b})
-                mode, cached = store.reserve_idempotency("submit_report", owner_id, idem_key, fp, ttl_s=IDEMPOTENCY_TTL_S)
-                if mode == "replay":
-                    # Never re-expose witness_token on replay
-                    return self._json(cached[0], {**cached[1], "replayed": True})
-                try:
-                    cid, token = store.submit_report(
-                        b.get("lat"), b.get("lon"), b.get("accuracy_m"), b.get("callback"),
-                        b.get("incident_type"), b.get("landmark", ""), b.get("context", ""),
-                        b.get("media_consent", False), correlation_id=self._req_id(),
-                    )
-                except Exception:
-                    store.abort_idempotency("submit_report", owner_id, idem_key)
-                    raise
-                store.complete_idempotency("submit_report", owner_id, idem_key, 201, {"id": cid})
-                return self._json(201, {"id": cid, "token": token})
-            cid, token = store.submit_report(
+                idem = ("submit_report", owner_id, idem_key, fp, IDEMPOTENCY_TTL_S)
+            mode, (status_code, payload) = store.submit_report_idempotent(
                 b.get("lat"), b.get("lon"), b.get("accuracy_m"), b.get("callback"),
                 b.get("incident_type"), b.get("landmark", ""), b.get("context", ""),
                 b.get("media_consent", False), correlation_id=self._req_id(),
+                idempotency=idem, owner_actor=owner_actor, owner_account_id=owner_account_id,
             )
-            return self._json(201, {"id": cid, "token": token})
+            if mode == "replay":
+                # Never re-expose witness_token on replay
+                return self._json(status_code, {**payload, "replayed": True})
+            return self._json(status_code, payload)
 
         m = re.fullmatch(r"/api/cases/(RQ-\d+)/actions", p)
         if m:
             sess = self._who({"operator", "responder", "facility"}, require_csrf=True)
             limiter.check("case_action", ip, limit=60, window_s=60)
             self._reject_unexpected(b, ALLOWED_ACTION_FIELDS, "/api/cases/<id>/actions")
-            action_scope = f"action:{m[1]}"
-            owner_id = sess["account_id"]
-            fp = request_fingerprint({"op": action_scope, "case_id": m[1], "body": b})
+            idem = None
             if idem_key:
                 if not IDEM_KEY_RE.match(idem_key):
                     raise RuleError("Invalid Idempotency-Key format")
-                mode, cached = store.reserve_idempotency(action_scope, owner_id, idem_key, fp, ttl_s=IDEMPOTENCY_TTL_S)
-                if mode == "replay":
-                    return self._json(cached[0], {**cached[1], "replayed": True})
+                action_scope = f"action:{m[1]}"
+                owner_id = sess["account_id"]
+                fp = request_fingerprint({"op": action_scope, "case_id": m[1], "body": b})
+                idem = (action_scope, owner_id, idem_key, fp, IDEMPOTENCY_TTL_S)
             action = str(b.pop("action", "") or "")
             reason = str(b.pop("reason", "") or "")
             expected_version = b.pop("expected_version", None)
             extra = {k: str(v) for k, v in b.items() if k in ("responder", "facility", "landmark", "target", "summary_id") and v is not None}
             if extra.get("responder") and extra["responder"] not in RESPONDERS:
-                if idem_key:
-                    store.abort_idempotency(action_scope, owner_id, idem_key)
                 raise RuleError("Unknown responder")
             if extra.get("facility") and extra["facility"] not in FACILITIES:
-                if idem_key:
-                    store.abort_idempotency(action_scope, owner_id, idem_key)
                 raise RuleError("Unknown facility")
-            try:
-                c = store.act(
-                    m[1], sess["role"], sess["actor"], action, reason,
-                    expected_version=expected_version, correlation_id=self._req_id(), **extra,
-                )
-            except Exception:
-                if idem_key:
-                    store.abort_idempotency(action_scope, owner_id, idem_key)
-                raise
+            mode, (status_code, c) = store.act_idempotent(
+                m[1], sess["role"], sess["actor"], action, reason,
+                expected_version=expected_version, correlation_id=self._req_id(),
+                idempotency=idem, owner_account_id=sess["account_id"], **extra,
+            )
+            c = dict(c)
             c.pop("witness_token", None)
-            if idem_key:
-                store.complete_idempotency(action_scope, owner_id, idem_key, 200, c)
-            return self._json(200, c)
+            c.pop("witness_token_expires_at", None)
+            c.pop("witness_token_revoked", None)
+            if mode == "replay":
+                return self._json(status_code, {**c, "replayed": True})
+            return self._json(status_code, c)
 
         if p == "/api/demo/seed":
             self._who({"operator"}, require_csrf=True)
@@ -858,6 +880,10 @@ if __name__ == "__main__":
     threading.Thread(target=timer_loop, args=(stop_event,), daemon=True).start()
     httpd = ThreadingHTTPServer((host, port), Handler)
     print(f"RESQNET PoC running on http://{host}:{port}  (synthetic data only, no real dispatch)")
+    if _PASSWORD_DRIFT_WARNINGS:
+        print("WARNING: Configured RESQNET_PASS_* differs from stored credentials (existing passwords retained):")
+        for account_id, env_var in _PASSWORD_DRIFT_WARNINGS:
+            print(f"  account={account_id} env={env_var} -> run rotate_password.py or set RESQNET_ROTATE_PASSWORDS=1")
     if _GENERATED_ACCOUNT_PASSWORDS:
         print("Individual ephemeral account passcodes (override with RESQNET_PASS_* env vars):")
         for actor, role, env_var, pw in _GENERATED_ACCOUNT_PASSWORDS:
