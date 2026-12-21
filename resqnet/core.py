@@ -8,12 +8,19 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import re
 import secrets
 import sqlite3
 import threading
 import time
 import unicodedata
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 # ---------------------------------------------------------------- states
 RECEIVED, UNDER_REVIEW, COORDINATING = "RECEIVED", "UNDER_REVIEW", "COORDINATING"
@@ -108,6 +115,31 @@ REDACT_TITLE_NAME_RE = re.compile(
     r"\b(?:mr|mrs|ms|miss|dr|shri|smt|kumari)\.?\s+[A-Z][a-zA-Z.'\-]+(?:\s+[A-Z][a-zA-Z.'\-]+){0,2}",
     re.IGNORECASE,
 )
+# Conservative contextual heuristic for unlabelled 2-3 word capitalized names directly preceding
+# a personal/clinical predicate (e.g. "Ravi Kumar is diabetic"). Defense-in-depth only.
+_NON_NAME_BIGRAM_WORDS = {
+    "outer", "inner", "ring", "road", "city", "north", "south", "east", "west",
+    "hospital", "trauma", "centre", "center", "clinic", "station", "police", "fire",
+    "brigade", "ambulance", "highway", "patrol", "traffic", "signal", "bridge", "flyover",
+    "gate", "bus", "stop", "main", "cross", "lane", "street", "block", "sector",
+    "heavy", "minor", "major", "severe", "zero", "high", "low", "two", "three", "four",
+    "wheeler", "vehicle", "car", "bike", "truck", "auto", "crash", "accident", "injury",
+    "head", "chest", "leg", "arm", "back", "neck", "patient", "victim", "caller", "driver",
+    "operator", "responder", "facility", "report", "case", "incident", "summary", "redacted",
+}
+REDACT_CONTEXTUAL_NAME_RE = re.compile(
+    r"\b([A-Z][a-zA-Z.'\-]+(?:\s+[A-Z][a-zA-Z.'\-]+){1,2})"
+    r"(?=\s+(?:is|was|has|had|needs|need|fell|got|hit|bleeding|injured|diabetic|unconscious|"
+    r"conscious|pregnant|stable|critical|allergic|suffering|taken|shifted|reported|called|lives|stays)\b)"
+)
+
+
+def _redact_contextual_name(m):
+    phrase = m.group(1)
+    words = [w.lower().rstrip(".,;") for w in phrase.split()]
+    if any(w in _NON_NAME_BIGRAM_WORDS for w in words):
+        return phrase
+    return "[redacted-name]"
 REDACT_CLINICAL_RE = re.compile(
     r"\b(?:diagnosed\s+with|history\s+of|suffering\s+from|on\s+medication(?:\s+for)?|allergic\s+to|prescribed)"
     r"\s+[^,.;\n]{2,60}"
@@ -200,7 +232,12 @@ def _bbox_deltas(lat, radius_m):
 
 
 def mask_phone(phone):
+    """Mask a plaintext phone number; never expose ciphertext length or tag suffixes."""
     s = str(phone or "")
+    if not s:
+        return ""
+    if s.startswith(("enc1:", "v2:")):
+        return "[REDACTED]"
     if len(s) >= 4:
         return "*" * max(0, len(s) - 4) + s[-4:]
     return "****"
@@ -262,42 +299,165 @@ def _xor_keystream(key, nonce, data):
     return bytes(out)
 
 
-def encrypt_callback(plaintext, master_key_bytes):
-    """Stdlib Encrypt-then-MAC (SHA-256 counter keystream + HMAC-SHA256) returning enc1:<nonce>:<ct>:<tag>."""
-    raw = str(plaintext or "").encode("utf-8")
-    enc_key = _derive_subkey(master_key_bytes, "resqnet-cb-enc-v1")
-    mac_key = _derive_subkey(master_key_bytes, "resqnet-cb-mac-v1")
-    nonce = secrets.token_bytes(16)
-    ct = _xor_keystream(enc_key, nonce, raw)
-    tag = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()
-    return f"enc1:{nonce.hex()}:{ct.hex()}:{tag.hex()}"
+def derive_callback_keys(data_key, key_id="k1"):
+    """Derive separated 256-bit AES-GCM encryption and HMAC blind-index keys.
+
+    - Prefers a 32-byte CSPRNG key (`bytes`, `base64:<...>`, or `hex:<...>`) expanded via HKDF-SHA256.
+    - If a passphrase string is given, stretches it via PBKDF2-HMAC-SHA256 (260,000 iterations)
+      with a domain-separated salt before expanding via HKDF-SHA256.
+    - Never uses single-round SHA-256 for v2 keys.
+    """
+    raw_bytes = None
+    is_passphrase = False
+    if isinstance(data_key, (bytes, bytearray)):
+        if len(data_key) == 32:
+            raw_bytes = bytes(data_key)
+        else:
+            raw_bytes = bytes(data_key)
+            is_passphrase = True
+    elif isinstance(data_key, str):
+        if data_key.startswith("base64:"):
+            decoded = base64.b64decode(data_key[7:].strip(), validate=True)
+            if len(decoded) != 32:
+                raise ValueError("base64: RESQNET_DATA_KEY must decode to exactly 32 bytes (256 bits)")
+            raw_bytes = decoded
+        elif data_key.startswith("hex:"):
+            decoded = bytes.fromhex(data_key[4:].strip())
+            if len(decoded) != 32:
+                raise ValueError("hex: RESQNET_DATA_KEY must decode to exactly 32 bytes (256 bits)")
+            raw_bytes = decoded
+        else:
+            raw_bytes = data_key.encode("utf-8")
+            is_passphrase = True
+    else:
+        raise ValueError("Unsupported data_key type")
+
+    if is_passphrase:
+        salt = f"resqnet-callback-kdf-v2:{key_id}".encode("utf-8")
+        kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=PBKDF2_ITERATIONS)
+        ikm = kdf.derive(raw_bytes)
+    else:
+        ikm = raw_bytes
+
+    enc_key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"resqnet-callback-aes256gcm-v2").derive(ikm)
+    idx_key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"resqnet-callback-blind-index-v2").derive(ikm)
+    return enc_key, idx_key
 
 
-def decrypt_callback(value, master_key_bytes):
-    """Decrypt enc1:... ciphertext; return legacy plaintext unchanged when not prefixed with enc1:."""
-    if not isinstance(value, str) or not value.startswith("enc1:"):
-        return value
-    if not master_key_bytes:
-        raise RuleError("RESQNET_DATA_KEY is required to decrypt callback records")
+def _legacy_decrypt_enc1(value, legacy_master_key_bytes):
+    """Legacy enc1: decryption ONLY for controlled one-time migration to v2 AES-256-GCM."""
+    if not legacy_master_key_bytes:
+        raise RuleError("RESQNET_DATA_KEY is required to decrypt legacy enc1: callback records")
     parts = value.split(":")
     if len(parts) != 4:
-        raise RuleError("Corrupted encrypted callback record")
+        raise RuleError("Corrupted legacy enc1: callback record")
     _, n_hex, c_hex, t_hex = parts
-    nonce = bytes.fromhex(n_hex)
-    ct = bytes.fromhex(c_hex)
-    tag = bytes.fromhex(t_hex)
-    enc_key = _derive_subkey(master_key_bytes, "resqnet-cb-enc-v1")
-    mac_key = _derive_subkey(master_key_bytes, "resqnet-cb-mac-v1")
+    try:
+        nonce = bytes.fromhex(n_hex)
+        ct = bytes.fromhex(c_hex)
+        tag = bytes.fromhex(t_hex)
+    except ValueError as exc:
+        raise RuleError("Corrupted legacy enc1: callback record") from exc
+    enc_key = _derive_subkey(legacy_master_key_bytes, "resqnet-cb-enc-v1")
+    mac_key = _derive_subkey(legacy_master_key_bytes, "resqnet-cb-mac-v1")
     expected = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()
     if not hmac.compare_digest(tag, expected):
-        raise RuleError("Encrypted callback authentication failed")
+        raise RuleError("Legacy encrypted callback authentication failed")
     return _xor_keystream(enc_key, nonce, ct).decode("utf-8")
 
 
-def callback_blind_index(callback, master_key_bytes):
-    """Deterministic HMAC-SHA256 blind index for rate limiting encrypted callbacks."""
-    idx_key = _derive_subkey(master_key_bytes, "resqnet-cb-idx-v1")
-    return hmac.new(idx_key, str(callback or "").encode("utf-8"), hashlib.sha256).hexdigest()
+def encrypt_callback(plaintext, enc_key, key_id="k1"):
+    """Vetted AES-256-GCM (PyCA cryptography) returning v2:aes256gcm:<key_id>:<nonce_b64>:<ct_tag_b64>."""
+    if not enc_key or len(enc_key) != 32:
+        raise ValueError("A 32-byte AES-256 encryption key is required")
+    nonce = os.urandom(12)
+    aad = f"v2:aes256gcm:{key_id}".encode("utf-8")
+    ct_and_tag = AESGCM(enc_key).encrypt(nonce, str(plaintext or "").encode("utf-8"), aad)
+    n_b64 = base64.urlsafe_b64encode(nonce).decode("ascii")
+    c_b64 = base64.urlsafe_b64encode(ct_and_tag).decode("ascii")
+    return f"v2:aes256gcm:{key_id}:{n_b64}:{c_b64}"
+
+
+def decrypt_callback(value, enc_key, legacy_master_key_bytes=None):
+    """Strictly parse and decrypt v2:aes256gcm:... envelopes; migrate/read enc1: only with legacy key."""
+    if not isinstance(value, str) or not value:
+        return value
+    if value.startswith("v2:"):
+        if not enc_key or len(enc_key) != 32:
+            raise RuleError("RESQNET_DATA_KEY is required to decrypt callback records")
+        parts = value.split(":")
+        if len(parts) != 5 or parts[0] != "v2" or parts[1] != "aes256gcm" or not parts[2]:
+            raise RuleError("Invalid or unsupported encrypted callback envelope")
+        key_id, n_b64, c_b64 = parts[2], parts[3], parts[4]
+        try:
+            nonce = base64.urlsafe_b64decode(n_b64.encode("ascii"))
+            ct_and_tag = base64.urlsafe_b64decode(c_b64.encode("ascii"))
+        except Exception as exc:
+            raise RuleError("Corrupted encrypted callback envelope encoding") from exc
+        if len(nonce) != 12 or len(ct_and_tag) < 16:
+            raise RuleError("Corrupted encrypted callback envelope length")
+        aad = f"v2:aes256gcm:{key_id}".encode("utf-8")
+        try:
+            pt = AESGCM(enc_key).decrypt(nonce, ct_and_tag, aad)
+        except InvalidTag as exc:
+            raise RuleError("Encrypted callback authentication failed") from exc
+        return pt.decode("utf-8")
+    if value.startswith("enc1:"):
+        return _legacy_decrypt_enc1(value, legacy_master_key_bytes)
+    if value.startswith("v") and ":" in value[:4]:
+        raise RuleError("Unsupported encrypted callback envelope version")
+    return value
+
+
+def callback_blind_index(callback, idx_key, key_id=None):
+    """Deterministic HMAC-SHA256 blind index using the dedicated blind-index key (optionally versioned)."""
+    digest = hmac.new(idx_key, str(callback or "").encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{key_id}:{digest}" if key_id else digest
+
+
+def envelope_key_id(value):
+    """Extract key_id from a v2:aes256gcm:<key_id>:... envelope, or None if not v2."""
+    if not isinstance(value, str) or not value.startswith("v2:aes256gcm:"):
+        return None
+    parts = value.split(":")
+    if len(parts) == 5 and parts[2]:
+        return parts[2]
+    return None
+
+
+_IDEM_SENSITIVE_KEYS = frozenset({
+    "token",
+    "witness_token",
+    "witness_token_expires_at",
+    "witness_token_revoked",
+    "callback",
+    "callback_hmac",
+    "password",
+    "password_hash",
+    "csrf",
+    "csrf_token",
+})
+
+
+def _sanitize_idempotency_response(obj):
+    """Recursively strip secrets, callbacks, and sensitive metadata before persisting idempotency JSON.
+
+    Also applies redact_sensitive() to free-text fields ('landmark', 'context') so PII/clinical/plate
+    details are not retained in plaintext inside idempotency_keys.
+    """
+    if isinstance(obj, dict):
+        cleaned = {}
+        for k, v in obj.items():
+            if k in _IDEM_SENSITIVE_KEYS:
+                continue
+            if k in ("landmark", "context") and isinstance(v, str):
+                cleaned[k] = redact_sensitive(v)
+            else:
+                cleaned[k] = _sanitize_idempotency_response(v)
+        return cleaned
+    if isinstance(obj, list):
+        return [_sanitize_idempotency_response(x) for x in obj]
+    return obj
 
 
 def redact_sensitive(text):
@@ -329,6 +489,7 @@ def redact_sensitive(text):
     s = REDACT_PHONE_RE.sub(_mask_phone_match, s)
     s = REDACT_NAME_LABEL_RE.sub(_redact_name_match, s)
     s = REDACT_TITLE_NAME_RE.sub("[redacted-name]", s)
+    s = REDACT_CONTEXTUAL_NAME_RE.sub(_redact_contextual_name, s)
     s = REDACT_CLINICAL_RE.sub("[redacted-clinical]", s)
     s = REDACT_ADDR_RE.sub("[redacted-address]", s)
     for tok, orig in preserved.items():
@@ -516,6 +677,11 @@ CREATE INDEX IF NOT EXISTS idx_cases_facility_created ON cases(facility, created
 CREATE INDEX IF NOT EXISTS idx_events_case_seq ON events(case_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_case_action_ts ON events(case_id, action, ts);
 CREATE INDEX IF NOT EXISTS idx_events_action_case_seq ON events(action, case_id, seq);
+CREATE TABLE IF NOT EXISTS key_checks (
+  key_id TEXT PRIMARY KEY,
+  check_value TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY,
   account_id TEXT NOT NULL,
@@ -556,19 +722,47 @@ END;
 
 class Store:
     def __init__(self, path=":memory:", clock=time.time, timeouts=None, start_number=1042,
-                 require_escalation_for_stalled=True, data_key=None):
-        self._data_key = None
-        if data_key:
-            dk = data_key.encode("utf-8") if isinstance(data_key, str) else bytes(data_key)
-            self._data_key = hashlib.sha256(dk).digest()
+                 require_escalation_for_stalled=True, data_key=None, key_id="k1",
+                 data_keys=None, active_key_id=None):
+        # Build versioned keyring: {key_id: (enc_key_32b, idx_key_32b)}.
+        self._keyring = {}
+        self._data_key = None  # legacy SHA-256 key retained ONLY for migrating enc1: rows
+        if data_keys:
+            if not isinstance(data_keys, dict) or not data_keys:
+                raise RuleError("data_keys must be a non-empty dict of {key_id: key}")
+            for kid, kval in data_keys.items():
+                kid_s = str(kid).strip()
+                if not kid_s or ":" in kid_s:
+                    raise RuleError(f"Invalid key_id: {kid!r}")
+                self._keyring[kid_s] = derive_callback_keys(kval, key_id=kid_s)
+            self._key_id = str(active_key_id or next(iter(self._keyring))).strip()
+            if self._key_id not in self._keyring:
+                raise RuleError(f"active_key_id={self._key_id!r} is not present in data_keys")
+            active_raw = data_keys[self._key_id]
+            dk_raw = active_raw.encode("utf-8") if isinstance(active_raw, str) else bytes(active_raw)
+            self._data_key = hashlib.sha256(dk_raw).digest()
+        elif data_key:
+            self._key_id = str(key_id or "k1").strip()
+            self._keyring[self._key_id] = derive_callback_keys(data_key, key_id=self._key_id)
+            dk_raw = data_key.encode("utf-8") if isinstance(data_key, str) else bytes(data_key)
+            self._data_key = hashlib.sha256(dk_raw).digest()
+        else:
+            self._key_id = str(key_id or "k1").strip()
+        self._enc_key, self._idx_key = self._keyring.get(self._key_id, (None, None))
         self.db = sqlite3.connect(path, check_same_thread=False, timeout=5.0, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         if path != ":memory:":
             self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA secure_delete=ON")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
-        self._migrate()
         self.clock = clock
+        try:
+            self._migrate()
+            self._validate_keyring()
+        except Exception:
+            self.db.close()
+            raise
         self.timeouts = dict(DEFAULT_TIMEOUTS, **(timeouts or {}))
         self.lock = threading.RLock()
         self.start_number = start_number
@@ -611,15 +805,42 @@ class Store:
         if "callback_hmac" not in case_cols:
             self.db.execute("ALTER TABLE cases ADD COLUMN callback_hmac TEXT DEFAULT ''")
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_cases_callback_hmac_created ON cases(callback_hmac, created)")
-        # Encrypt any legacy plaintext callback rows when RESQNET_DATA_KEY / data_key is configured.
-        if self._data_key:
-            plain_cbs = self.db.execute(
-                "SELECT id, callback FROM cases WHERE callback != '' AND callback NOT LIKE 'enc1:%'"
+        # Migrate legacy plaintext and enc1: callback rows to v2 AES-256-GCM when key is configured.
+        if self._enc_key:
+            legacy_cbs = self.db.execute(
+                "SELECT id, callback FROM cases WHERE callback != '' AND callback NOT LIKE 'v2:aes256gcm:%'"
             ).fetchall()
-            for pc_id, pc_val in plain_cbs:
+            for pc_id, pc_val in legacy_cbs:
+                pt = decrypt_callback(pc_val, self._enc_key, legacy_master_key_bytes=self._data_key)
+                new_env = encrypt_callback(pt, self._enc_key, key_id=self._key_id)
+                # Verify newly encrypted envelope decrypts back identically before updating DB.
+                if decrypt_callback(new_env, self._enc_key) != pt:
+                    raise RuleError("Callback encryption round-trip verification failed during migration")
                 self.db.execute(
                     "UPDATE cases SET callback=?, callback_hmac=? WHERE id=?",
-                    (encrypt_callback(pc_val, self._data_key), callback_blind_index(pc_val, self._data_key), pc_id),
+                    (new_env, callback_blind_index(pt, self._idx_key, key_id=self._key_id), pc_id),
+                )
+        # Scrub any legacy persisted idempotency responses containing plaintext callbacks or tokens.
+        idem_rows = self.db.execute(
+            "SELECT scope, owner_id, idem_key, response_json FROM idempotency_keys WHERE response_json IS NOT NULL"
+        ).fetchall()
+        for ir in idem_rows:
+            raw_json = ir[3]
+            if not raw_json:
+                continue
+            try:
+                parsed = json.loads(raw_json)
+            except Exception:
+                self.db.execute(
+                    "UPDATE idempotency_keys SET response_json='{}' WHERE scope=? AND owner_id=? AND idem_key=?",
+                    (ir[0], ir[1], ir[2]),
+                )
+                continue
+            sanitized = json.dumps(_sanitize_idempotency_response(parsed), allow_nan=False, default=str)
+            if sanitized != raw_json:
+                self.db.execute(
+                    "UPDATE idempotency_keys SET response_json=? WHERE scope=? AND owner_id=? AND idem_key=?",
+                    (sanitized, ir[0], ir[1], ir[2]),
                 )
         # Migrate any legacy plaintext witness tokens to case-bound SHA-256 digests in place.
         plain_toks = self.db.execute(
@@ -676,6 +897,34 @@ class Store:
             self.db.execute("ALTER TABLE facility_summaries ADD COLUMN original_summary_sent REAL")
         if "orig_ack_latency_s" not in fs_cols:
             self.db.execute("ALTER TABLE facility_summaries ADD COLUMN orig_ack_latency_s REAL")
+
+    def sanitize_storage(self):
+        """Verify zero plaintext callbacks remain in live tables, truncate WAL, and VACUUM SQLite pages.
+
+        Note: reduces residual plaintext in SQLite pages/WAL files; does NOT guarantee forensic erasure
+        on SSDs, copy-on-write filesystems, OS snapshots, or historical backups.
+        """
+        with self.lock:
+            plain_cb = self.db.execute(
+                "SELECT COUNT(*) FROM cases WHERE callback != '' AND callback NOT LIKE 'v2:aes256gcm:%'"
+            ).fetchone()[0]
+            if plain_cb > 0:
+                raise RuleError(
+                    f"Cannot finalize cleanup: {plain_cb} unmigrated callback row(s) remain. "
+                    "Open the DB with RESQNET_DATA_KEY / RESQNET_DATA_KEYS first."
+                )
+            now = self.clock()
+            with self._tx():
+                self.db.execute("DELETE FROM idempotency_keys WHERE expires_at <= ?", (now,))
+                self.db.execute("DELETE FROM sessions WHERE expires_at <= ? OR idle_expires_at <= ?", (now, now))
+                self.db.execute("DELETE FROM rate_limits WHERE expires_at <= ?", (now,))
+            wal_res = self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            self.db.execute("VACUUM")
+            return {
+                "unmigrated_callbacks": int(plain_cb),
+                "wal_checkpoint": tuple(wal_res) if wal_res is not None else None,
+                "vacuum": "ok",
+            }
 
     def close(self):
         with self.lock:
@@ -879,7 +1128,7 @@ class Store:
                         raise ConflictError("Idempotency-Key was already used with a different request payload")
                     if row["status"] != "completed":
                         raise ConflictError("A request with this Idempotency-Key is already in progress")
-                    return "replay", (row["response_code"], json.loads(row["response_json"]))
+                    return "replay", (row["response_code"], _sanitize_idempotency_response(json.loads(row["response_json"])))
                 self.db.execute(
                     "INSERT INTO idempotency_keys(scope,owner_id,idem_key,fingerprint,status,created_at,expires_at)"
                     " VALUES(?,?,?,?,'in_progress',?,?)",
@@ -888,11 +1137,8 @@ class Store:
                 return "execute", None
 
     def complete_idempotency(self, scope, owner_id, idem_key, response_code, response_obj):
-        """Mark a reserved idempotency key completed with a sanitized (token-free) response."""
-        safe = dict(response_obj) if isinstance(response_obj, dict) else response_obj
-        if isinstance(safe, dict):
-            safe.pop("token", None)
-            safe.pop("witness_token", None)
+        """Mark a reserved idempotency key completed with a sanitized (no callbacks/tokens/PII) response."""
+        safe = _sanitize_idempotency_response(response_obj)
         payload = json.dumps(safe, allow_nan=False, default=str)
         with self.lock:
             with self._tx():
@@ -924,16 +1170,13 @@ class Store:
                 raise ConflictError("Idempotency-Key was already used with a different request payload")
             if row["status"] != "completed":
                 raise ConflictError("A request with this Idempotency-Key is already in progress")
-            return row["response_code"], json.loads(row["response_json"])
+            return row["response_code"], _sanitize_idempotency_response(json.loads(row["response_json"]))
         return None
 
     def _store_completed_idempotency_in_tx(self, scope, owner_id, idem_key, fingerprint,
                                            response_code, response_obj, now, ttl_s):
         """Inside the same transaction as the business action, persist the sanitized completed replay record."""
-        safe = dict(response_obj) if isinstance(response_obj, dict) else response_obj
-        if isinstance(safe, dict):
-            safe.pop("token", None)
-            safe.pop("witness_token", None)
+        safe = _sanitize_idempotency_response(response_obj)
         payload = json.dumps(safe, allow_nan=False, default=str)
         self.db.execute(
             "INSERT INTO idempotency_keys("
@@ -1148,10 +1391,97 @@ class Store:
             (event_id, cid, self.clock(), role, actor, action, frm, to, clean_reason, str(correlation_id or "")[:64]),
         )
 
+    def _validate_keyring(self):
+        """Validate configured keys against key_checks and confirm required historical key_ids exist."""
+        if not self._keyring:
+            return
+        now = self.clock()
+        for kid, (enc_k, _) in self._keyring.items():
+            row = self.db.execute("SELECT check_value FROM key_checks WHERE key_id=?", (kid,)).fetchone()
+            if row is not None:
+                try:
+                    val = decrypt_callback(row["check_value"], enc_k)
+                except RuleError as exc:
+                    raise RuleError(f"Key validation failed for key_id={kid}: wrong or corrupted key") from exc
+                if val != "RESQNET-KEY-CHECK-V2":
+                    raise RuleError(f"Key validation failed for key_id={kid}: check value mismatch")
+            else:
+                cv = encrypt_callback("RESQNET-KEY-CHECK-V2", enc_k, key_id=kid)
+                self.db.execute(
+                    "INSERT INTO key_checks(key_id, check_value, created_at) VALUES(?,?,?)",
+                    (kid, cv, now),
+                )
+        # Ensure every v2 key_id referenced in cases is available in the keyring.
+        rows = self.db.execute(
+            "SELECT DISTINCT callback FROM cases WHERE callback LIKE 'v2:aes256gcm:%'"
+        ).fetchall()
+        missing = set()
+        for r in rows:
+            kid = envelope_key_id(r[0])
+            if kid and kid not in self._keyring:
+                missing.add(kid)
+        if missing:
+            raise RuleError(f"Missing required historical decryption key(s): {', '.join(sorted(missing))}")
+
+    def _decrypt_with_keyring(self, value):
+        if not isinstance(value, str) or not value:
+            return value
+        if value.startswith("v2:aes256gcm:"):
+            kid = envelope_key_id(value)
+            if not kid:
+                raise RuleError("Invalid encrypted callback envelope")
+            entry = self._keyring.get(kid)
+            if entry is None:
+                raise RuleError(f"Missing decryption key for key_id={kid}")
+            return decrypt_callback(value, entry[0])
+        return decrypt_callback(value, self._enc_key, legacy_master_key_bytes=self._data_key)
+
+    def _candidate_blind_indexes(self, callback):
+        """Return versioned + legacy candidate blind indexes across all active/historical keys."""
+        cands = []
+        for kid, (_, idx_k) in self._keyring.items():
+            cands.append(callback_blind_index(callback, idx_k, key_id=kid))
+            cands.append(callback_blind_index(callback, idx_k, key_id=None))
+        return cands
+
+    def rotate_callback_keys(self, actor="admin-cli"):
+        """Resumably re-encrypt callbacks and blind indexes to the active key_id with round-trip verification."""
+        if not self._enc_key or not self._idx_key:
+            raise RuleError("Active encryption key is required to rotate callback keys")
+        target_prefix = f"v2:aes256gcm:{self._key_id}:"
+        idx_prefix = f"{self._key_id}:"
+        migrated = 0
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, callback, callback_hmac FROM cases WHERE callback != ''"
+                " AND (callback NOT LIKE ? OR callback_hmac NOT LIKE ?)",
+                (target_prefix + "%", idx_prefix + "%"),
+            ).fetchall()
+            for r in rows:
+                cid, cb_val = r["id"], r["callback"]
+                with self._tx():
+                    pt = self._decrypt_with_keyring(cb_val)
+                    new_env = encrypt_callback(pt, self._enc_key, key_id=self._key_id)
+                    if decrypt_callback(new_env, self._enc_key) != pt:
+                        raise RuleError(f"Key rotation round-trip verification failed for {cid}")
+                    new_idx = callback_blind_index(pt, self._idx_key, key_id=self._key_id)
+                    self.db.execute(
+                        "UPDATE cases SET callback=?, callback_hmac=? WHERE id=?",
+                        (new_env, new_idx, cid),
+                    )
+                    migrated += 1
+            if migrated > 0:
+                with self._tx():
+                    self._event(
+                        "SYSTEM", "system", str(actor)[:64], "keys_rotated",
+                        "", "", f"active_key_id={self._key_id}; migrated={migrated}",
+                    )
+        return migrated
+
     def _decode_case_row(self, row):
         d = dict(row)
         if "callback" in d:
-            d["callback"] = decrypt_callback(d["callback"], self._data_key)
+            d["callback"] = self._decrypt_with_keyring(d["callback"])
         d.pop("callback_hmac", None)
         return d
 
@@ -1269,13 +1599,15 @@ class Store:
                     replay = self._check_or_replay_idempotency_in_tx(scope, owner_id, idem_key, fingerprint, now)
                     if replay is not None:
                         return "replay", replay
-                if self._data_key:
-                    cb_hmac = callback_blind_index(callback, self._data_key)
+                if self._enc_key:
+                    cands = self._candidate_blind_indexes(callback)
+                    ph = ",".join("?" for _ in cands)
                     n = self.db.execute(
-                        "SELECT COUNT(*) FROM cases WHERE callback_hmac=? AND created>?",
-                        (cb_hmac, since),
+                        f"SELECT COUNT(*) FROM cases WHERE callback_hmac IN ({ph}) AND created>?",
+                        (*cands, since),
                     ).fetchone()[0]
-                    stored_cb = encrypt_callback(callback, self._data_key)
+                    cb_hmac = callback_blind_index(callback, self._idx_key, key_id=self._key_id)
+                    stored_cb = encrypt_callback(callback, self._enc_key, key_id=self._key_id)
                 else:
                     cb_hmac = ""
                     n = self.db.execute(
@@ -2038,7 +2370,8 @@ class Store:
                     "lon": round(c["lon"], 3),
                     "accuracy_m": c["accuracy_m"],
                     "landmark": redact_sensitive(c["landmark"]),
-                    "callback_masked": mask_phone(c["callback"]),
+                    # Never decrypt or mask ciphertext in ordinary exports; emit a fixed privacy-safe placeholder.
+                    "callback_masked": "[REDACTED]" if c.get("callback") else "",
                     "incident_type": c["incident_type"],
                     "context": redact_sensitive(c["context"]),
                     "media_consent": bool(c["media_consent"]),

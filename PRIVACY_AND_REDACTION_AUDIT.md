@@ -57,8 +57,21 @@ Covered by `tests/test_privacy_hardening.py`, `tests/test_witness_token_and_priv
 
 ---
 
-## 5. Known Limitations & Remaining Privacy Risks
+## 5. Role-Based Field Authorization Matrix
 
-- **Pattern-based redaction is defense-in-depth:** Novel phrasing, typos, unlabeled standalone names, regional-language terms, or rare clinical shorthand can bypass regexes.
-- **Plaintext `callback` at rest:** Stored unencrypted in SQLite so operators can place callbacks; production deployments require OS/volume encryption or envelope-encrypted column storage.
-- **Not legally certified:** Formal DPDP/HIPAA/emergency-services review is required prior to any live pilot.
+| Field | Witness | Responder | Facility | Operator | Export |
+|---|---|---|---|---|---|
+| `id`, `state` | Own case only | Assigned tasks | Assigned summaries | All | Allowlisted |
+| `callback` | N/A | Assigned tasks | **Excluded** | Authorized decrypted | `[REDACTED]` |
+| `callback_hmac` | Never | Never | Never | Never | Never |
+| `witness_token` (hash/exp/revoked) | Never | Never | Never | Never | Never |
+| `landmark`, `context` | Never | Assigned tasks | **Redacted** | Original authorized | **Redacted** |
+| `lat`, `lon` | Never | Assigned tasks | Exact omitted | Original authorized | Coarsened (`3` dec) |
+
+## 6. Known Limitations, False Positives & False Negatives
+
+- **Contextual unlabelled-name heuristic (`REDACT_CONTEXTUAL_NAME_RE`):** Redacts 2–3 word capitalized phrases directly before personal/clinical predicates (e.g., `"Ravi Kumar is diabetic"` → `"[redacted-name] is [redacted-clinical]"`) while skipping common road/place/facility/status words (`Outer Ring`, `City Hospital`, `Main Road`, `vehicle on fire`).
+- **False negatives (inherent to pattern matching):** Standalone unlabelled names without a predicate, lowercase unlabelled names, typos, regional scripts, or novel clinical shorthand can still pass through unredacted.
+- **False positives:** Uncommon capitalized place or landmark names directly followed by words like `"is"` or `"was"` may be masked as `[redacted-name]`.
+- **Encrypted `callback` at rest:** Stored using vetted PyCA `cryptography==51.0.1` **AES-256-GCM** (`v2:aes256gcm:<key_id>:...`) with versioned `callback_hmac` blind indexes and resumable key rotation (`rotate_keys.py`) when `RESQNET_DATA_KEY` / `RESQNET_DATA_KEYS` is set.
+- **Not legally certified:** Technical redaction and encryption are defense-in-depth; formal DPDP/HIPAA/emergency-services review is required prior to any live pilot.

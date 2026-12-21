@@ -52,8 +52,11 @@ ACTOR_TO_ACCOUNT_ID = {actor: aid for aid, _, actor, _ in ACCOUNT_SPECS}
 IS_PRODUCTION = os.environ.get("RESQNET_ENV", "development").strip().lower() == "production"
 ROTATE_FROM_ENV = os.environ.get("RESQNET_ROTATE_PASSWORDS", "").strip() == "1"
 DATA_KEY = os.environ.get("RESQNET_DATA_KEY", "").strip() or None
-if IS_PRODUCTION and not DATA_KEY:
-    raise RuntimeError("RESQNET_DATA_KEY must be set in production to encrypt callback numbers at rest.")
+DATA_KEYS_RAW = os.environ.get("RESQNET_DATA_KEYS", "").strip() or None
+DATA_KEYS = json.loads(DATA_KEYS_RAW) if DATA_KEYS_RAW else None
+ACTIVE_KEY_ID = os.environ.get("RESQNET_ACTIVE_KEY_ID", "").strip() or None
+if IS_PRODUCTION and not (DATA_KEY or DATA_KEYS):
+    raise RuntimeError("RESQNET_DATA_KEY or RESQNET_DATA_KEYS must be set in production to encrypt callback numbers at rest.")
 
 SESSION_COOKIE = "resqnet_session"
 SESSION_TTL_S = int(os.environ.get("RESQNET_SESSION_TTL_S", "3600"))
@@ -93,7 +96,7 @@ def _is_trusted_proxy(ip_obj):
         return True
     return any(ip_obj in net for net in TRUSTED_PROXY_NETWORKS)
 
-store = Store(DB_PATH, timeouts=TIMEOUTS, data_key=DATA_KEY)
+store = Store(DB_PATH, timeouts=TIMEOUTS, data_key=DATA_KEY, data_keys=DATA_KEYS, active_key_id=ACTIVE_KEY_ID)
 _PASSWORD_DRIFT_WARNINGS = []
 
 
@@ -346,24 +349,40 @@ class Handler(BaseHTTPRequestHandler):
         peer_raw = self.client_address[0] if self.client_address else "unknown"
         peer_ip = _parse_ip(peer_raw)
         # Only parse X-Forwarded-For when the direct peer is a verified trusted proxy IP/network.
+        # Never trust X-Real-IP or Forwarded headers automatically.
         if peer_ip is None or not _is_trusted_proxy(peer_ip):
             return str(peer_ip) if peer_ip is not None else "unknown"
-        xff = self.headers.get("X-Forwarded-For") or ""
-        if not xff.strip():
+        # Combine duplicate X-Forwarded-For headers in order (never silently drop duplicates).
+        if hasattr(self.headers, "get_all"):
+            xff_headers = self.headers.get_all("X-Forwarded-For") or []
+        else:
+            raw_xff = self.headers.get("X-Forwarded-For")
+            xff_headers = [raw_xff] if raw_xff else []
+        if not xff_headers:
             return str(peer_ip)
-        parts = [p.strip() for p in xff.split(",")]
+        combined = ",".join(xff_headers)
+        if not combined.strip():
+            return str(peer_ip)
+        parts = [p.strip() for p in combined.split(",")]
+        if len(parts) > 16:
+            # Excessive forwarding chain: reject and fall back to verified direct peer.
+            return str(peer_ip)
         parsed_chain = []
         for part in parts:
             ip_obj = _parse_ip(part)
             if ip_obj is None:
-                # Malformed forwarding chain: reject entire header and fall back to verified peer IP.
+                # Malformed or empty entry in chain: reject entire header and fall back to peer IP.
                 return str(peer_ip)
             parsed_chain.append(ip_obj)
+        # When explicit hop count is configured, trust strictly the hop at -TRUSTED_PROXY_HOPS
+        # (ignoring any attacker-prepended entries to the left).
+        if TRUSTED_PROXY_HOPS > 0:
+            if len(parsed_chain) < TRUSTED_PROXY_HOPS:
+                return str(peer_ip)
+            return str(parsed_chain[-TRUSTED_PROXY_HOPS])
         for ip_obj in reversed(parsed_chain):
             if not _is_trusted_proxy(ip_obj):
                 return str(ip_obj)
-        if TRUSTED_PROXY_HOPS > 0 and len(parsed_chain) >= TRUSTED_PROXY_HOPS:
-            return str(parsed_chain[-TRUSTED_PROXY_HOPS])
         return str(peer_ip)
 
     def _check_origin(self):
@@ -932,8 +951,8 @@ if __name__ == "__main__":
     threading.Thread(target=timer_loop, args=(stop_event,), daemon=True).start()
     httpd = ThreadingHTTPServer((host, port), Handler)
     print(f"RESQNET PoC running on http://{host}:{port}  (synthetic data only, no real dispatch)")
-    if not DATA_KEY:
-        print("WARNING: RESQNET_DATA_KEY is not set; callback numbers are stored unencrypted in dev mode.")
+    if not (DATA_KEY or DATA_KEYS):
+        print("WARNING: RESQNET_DATA_KEY / RESQNET_DATA_KEYS is not set; callback numbers are stored unencrypted in dev mode.")
     if _PASSWORD_DRIFT_WARNINGS:
         print("WARNING: Configured RESQNET_PASS_* differs from stored credentials (existing passwords retained):")
         for account_id, env_var in _PASSWORD_DRIFT_WARNINGS:

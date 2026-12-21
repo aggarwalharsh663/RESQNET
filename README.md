@@ -62,7 +62,7 @@ py -m unittest discover -s tests -t .
 
 *(On Linux/macOS, substitute `python3` for `py`.)*
 
-Currently **160 automated tests** across 29 test modules cover core state-machine rules, individual per-account authentication & anti-impersonation, persistent password rotation, server-enforced `must_change_password`, real operator ownership & reassignment, mandatory closure reasons & state-based note/escalation policies, facility summary reassignment & dual timers, crash-atomic single-transaction idempotency, SQL-aggregated metrics & full frontend/backend pagination, TOCTOU duplicate gating, deterministic timeout races, hashed witness tokens & existence-oracle closure, hardened redaction, durable bounded SQLite sessions/rate limits (fail-closed capacity, no active eviction) & CIDR-validated trusted proxies, strict legacy session rejection, HTTP hardening, and clean release packaging.
+Currently **182 automated tests** across 36 test modules cover core state-machine rules, individual per-account authentication & anti-impersonation, persistent password rotation, server-enforced `must_change_password`, real operator ownership & reassignment, mandatory closure reasons & state-based note/escalation policies, facility summary reassignment & dual timers, crash-atomic single-transaction idempotency, SQL-aggregated metrics & full frontend/backend pagination, TOCTOU duplicate gating, deterministic timeout races, hashed witness tokens & existence-oracle closure, hardened redaction, durable bounded SQLite sessions/rate limits (fail-closed capacity, no active eviction) & CIDR-validated trusted proxies, strict legacy session rejection, HTTP hardening, and clean release packaging.
 
 ### Clean release packaging
 
@@ -150,12 +150,14 @@ All endpoints enforce bounded, indexed SQLite-backed rate limits (`429` + `Retry
 resqnet-poc/
   start.bat                        Windows one-click launcher (`start.bat fast`)
   build_release.py                 Clean ZIP packager + SHA-256 checksum
+  rotate_keys.py                   Callback AEAD key-rotation & blind-index migration CLI
   rotate_password.py               Explicit administrative password-rotation CLI
+  sanitize_db.py                   WAL checkpoint, expiry prune & VACUUM maintenance CLI
   server.py                        Hardened stdlib HTTP server + JSON API
   simulate.py                      Scripted synthetic run with simulated clock
   resqnet/core.py                  SQLite store, auth, sessions, rate limits, idempotency, state machine, metrics
   static/                          No-build SPA (index.html, app.js, style.css)
-  tests/                           160 unit, security, API, perf & concurrency tests
+  tests/                           182 unit, security, API, perf & concurrency tests
   LICENSE                          MIT License
   .gitignore / .gitattributes      Repo hygiene & line-ending config
 ```
@@ -166,7 +168,7 @@ resqnet-poc/
 
 - **Single-host SQLite WAL:** Durable SQLite WAL storage safely supports multiple processes sharing one local filesystem (`sessions`, `rate_limits`, `idempotency_keys`, `cases`, `events`), but is **not** a distributed multi-host store; horizontal multi-node deployments require Redis/PostgreSQL.
 - **No built-in TLS or IdP/MFA:** Terminate TLS at a reverse proxy with `RESQNET_COOKIE_SECURE=1` and configure `RESQNET_TRUSTED_PROXIES` outside `127.0.0.1`. Replace local PBKDF2 accounts with OAuth2/OIDC + MFA before any live pilot.
-- **Callback encryption at rest:** When `RESQNET_DATA_KEY` is configured (required when `RESQNET_ENV=production`), `callback` numbers are encrypted in SQLite using stdlib Encrypt-then-MAC (`enc1:<nonce>:<ct>:<hmac>`) with an HMAC-SHA256 `callback_hmac` blind index for rate limiting. In dev mode without `RESQNET_DATA_KEY`, plaintext is kept with a startup warning.
+- **Callback encryption at rest (AEAD):** When `RESQNET_DATA_KEY` is configured (required when `RESQNET_ENV=production`), `callback` numbers are encrypted in SQLite using vetted **PyCA `cryptography==51.0.1` AES-256-GCM** (`v2:aes256gcm:<key_id>:<nonce_b64>:<ct_tag_b64>`, with AAD binding and separated HKDF/PBKDF2 encryption vs. HMAC-SHA256 `callback_hmac` blind-index keys). Generate a 256-bit key with: `py -c "import secrets, base64; print('base64:' + base64.b64encode(secrets.token_bytes(32)).decode())"`. Legacy `enc1:` and plaintext rows auto-migrate to `v2:aes256gcm:` on startup. *(Using a vetted library is not a substitute for an independent formal cryptographic audit.)*
 - **Regex redaction limits:** Free-text redaction is defense-in-depth and can both miss novel phrasing and over-redact unrelated digit runs (e.g., 8+ consecutive digits inside hex IDs).
 - **Not legally certified:** Privacy, telecom, health-data, and emergency-service compliance must be reviewed with qualified stakeholders before any pilot.
 

@@ -44,9 +44,10 @@ class ResidualLimitsFixesTests(unittest.TestCase):
             try:
                 cid, _ = s.submit_report(12.9165, 80.1006, 10, "+919800000099", "road_crash")
                 raw_row = s.db.execute("SELECT callback, callback_hmac FROM cases WHERE id=?", (cid,)).fetchone()
-                self.assertTrue(raw_row["callback"].startswith("enc1:"))
+                self.assertTrue(raw_row["callback"].startswith("v2:aes256gcm:"))
                 self.assertNotIn("9800000099", raw_row["callback"])
-                self.assertTrue(len(raw_row["callback_hmac"]) == 64)
+                self.assertTrue(raw_row["callback_hmac"].startswith("k1:"))
+                self.assertEqual(len(raw_row["callback_hmac"].split(":", 1)[1]), 64)
 
                 # Authorized operator read decrypts cleanly
                 self.assertEqual(s.get(cid)["callback"], "+919800000099")

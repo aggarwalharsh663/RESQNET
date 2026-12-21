@@ -1,0 +1,33 @@
+# Example Nginx reverse-proxy configuration for RESQNET PoC.
+# Strips client-supplied forwarding headers and reconstructs X-Forwarded-For
+# strictly from the verified TCP peer ($remote_addr).
+#
+# Pair with RESQNET environment variables:
+#   RESQNET_ENV=production
+#   RESQNET_COOKIE_SECURE=1
+#   RESQNET_TRUSTED_PROXIES=127.0.0.1
+#   RESQNET_TRUSTED_PROXY_HOPS=1
+#   RESQNET_DATA_KEY=base64:<32-byte-csprng-key>
+
+server {
+    listen 443 ssl http2;
+    server_name resqnet.example.invalid;
+
+    ssl_certificate     /etc/ssl/certs/resqnet.crt;
+    ssl_certificate_key /etc/ssl/private/resqnet.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    client_max_body_size 12k;
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+
+        # Discard client-supplied forwarding headers; overwrite with real TCP peer.
+        proxy_set_header Host              $host;
+        proxy_set_header X-Forwarded-For   $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP         "";
+        proxy_set_header Forwarded         "";
+    }
+}
