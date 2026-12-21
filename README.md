@@ -182,4 +182,4 @@ resqnet-poc/
 - **Regex redaction limits:** Free-text redaction is defense-in-depth and can both miss novel phrasing and over-redact unrelated digit runs (e.g., 8+ consecutive digits inside hex IDs).
 - **Not legally certified:** Privacy, telecom, health-data, and emergency-service compliance must be reviewed with qualified stakeholders before any pilot.
 
-**Demo Video / Resource:** https://drive.google.com/file/d/14bK-OctjEsoxEx3Suvml0Lga4A04gnyW/view?usp=sharing
+**Demo Video / Resource:** https://drive.google.com/file/d/1ZZawuRcd3CK1d6I_DrOcxXYL3iG2IRcJ/view?usp=sharing
