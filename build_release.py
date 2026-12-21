@@ -17,6 +17,7 @@ INCLUDE_FILES = [
     "rotate_password.py",
     "rotate_keys.py",
     "sanitize_db.py",
+    "preflight.py",
     "requirements.txt",
     "simulate.py",
     "start.bat",

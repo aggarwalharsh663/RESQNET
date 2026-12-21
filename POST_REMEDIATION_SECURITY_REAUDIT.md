@@ -48,3 +48,26 @@
 **Assessment:** **Suitable only for controlled synthetic-data testing** (and requires formal security/privacy review plus verified deployment controls before any live-data use).
 
 All 7 targeted remediation items pass automated regression tests and independent live probes; remaining items are inherent deployment, forensic, and regulatory boundaries outside application code.
+
+---
+
+## 5. Post-`f970ce5` Hardening & Verification Addendum (2026-12-21)
+
+Preserving the historical `84a9880` → `f970ce5` baseline (`182/182` tests) above, the following follow-up fixes and verifications were completed after `f970ce5`:
+
+| Item | Change | Verification | Status |
+|---|---|---|---|
+| **Dependency docs & clean install** | Replaced outdated stdlib-only claims in `README.md`, `server.py`, `resqnet/core.py`, `start.bat` (startup check), and `DEMO_VIDEO_PRODUCTION_GUIDE.md` with accurate `cryptography==51.0.1` (`requirements.txt`) requirements | Clean `py -m venv` install + AEAD round-trip (`cryptography==51.0.1`, `cffi==2.1.1`, `pycparser==3.12`) | **Fixed and dynamically verified** |
+| **Adversarial keyring hardening** | Added `parse_keyring_json()` (rejects duplicate JSON `key_id`s, `>16 KB`, bad types), strict `KEY_ID_RE` (no whitespace collision/Unicode), and `MIN_DATA_PASSPHRASE_LEN = 16` | `tests/test_keyring_adversarial.py` (5/5 passed) | **Fixed and dynamically verified** |
+| **Redaction precision** | Fixed `REDACT_ADDR_RE` (`Outer Ring Road crash`, `Road accident reported`, `Hospital Road traffic blocked`) and `_redact_name_match()` (`Patient is unconscious` → `Patient is [redacted-clinical]`) | `tests/test_redaction_precision.py` + privacy corpus (11/11 in `0.435s`) | **Fixed and dynamically verified** |
+| **Proxy hop & startup validation** | Added `_parse_trusted_proxy_hops()` (`0..16`, requires `RESQNET_TRUSTED_PROXIES` when `>0`) and tightened `deploy/nginx.conf.example` (`HOST=127.0.0.1`, clears `X-Forwarded-Host`/`X-Forwarded-Port`/`X-Real-IP`/`Forwarded`) | `tests/test_client_ip_hardening.py` + `test_security_reaudit_fixes.py` (8/8 in `0.274s`) | **Fixed and dynamically verified** *(edge proxy sanitization remains deployment-dependent)* |
+| **SQLite WAL & integrity check** | Live validation of `sanitize_storage()` / `sanitize_db.py` on seeded legacy plaintext DB | `journal_mode=wal`, `secure_delete=1`, `wal_checkpoint=(0,0,0)`, `integrity_check=ok`, `fk_errors=0`, zero plaintext bytes in DB/WAL | **Fixed and dynamically verified** *(SSD/snapshot erasure remains accepted limitation)* |
+| **Deployment security preflight** | Added standalone `preflight.py` (fails closed on missing/wrong keys, insecure cookies, `:memory:` DB, `RESQNET_FAST=1`, `RESQNET_ROTATE_PASSWORDS=1`, bad proxy config) | `tests/test_preflight.py` (3/3 passed) | **Fixed and regression-tested** |
+| **Reproducible release archive** | Verified 2 consecutive `build_release.py` builds | `byte_identical=True`, `58` files, `153,466` bytes, SHA-256 `cc4faa97c0bb87f72c56eb6eaa1c87001c3c8a1d37600f06faa64780a59b154b`, zero forbidden/secret hits | **Fixed and dynamically verified** |
+
+### Updated Verified Test Suite (2026-12-21)
+- **Command:** `py -m unittest discover -s tests -t .`
+- **Discovered / Executed / Passed:** **`192 / 192 / 192`** (`39` test modules)
+- **Failed / Errors / Skipped:** **`0 / 0 / 0`**
+- **Runtime:** **`65.594s`**
+- **Release status:** Remains **Suitable only for controlled synthetic-data testing** (not certified production-ready without verified TLS, reverse-proxy sanitization, secret-manager/KMS keyring, IdP/MFA, encrypted backup rotation, and multi-host storage).

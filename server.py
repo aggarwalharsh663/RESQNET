@@ -1,4 +1,4 @@
-"""RESQNET proof of concept: hardened web server (Python standard library only).
+"""RESQNET proof of concept: hardened web server (requires cryptography==51.0.1; see requirements.txt).
 
 Run:  python3 server.py          then open http://127.0.0.1:8000
 Fast timers for a live demo:  RESQNET_FAST=1 python3 server.py
@@ -19,7 +19,7 @@ from urllib.parse import urlparse, parse_qs
 
 from resqnet.core import (
     Store, RuleError, RateLimitError, SessionCapacityError, ConflictError, NotFoundError,
-    MAX_PAGE_SIZE, DEFAULT_PAGE_SIZE, INCIDENT_TYPES, request_fingerprint,
+    MAX_PAGE_SIZE, DEFAULT_PAGE_SIZE, INCIDENT_TYPES, request_fingerprint, parse_keyring_json,
 )
 
 ROOT = Path(__file__).parent
@@ -53,7 +53,7 @@ IS_PRODUCTION = os.environ.get("RESQNET_ENV", "development").strip().lower() == 
 ROTATE_FROM_ENV = os.environ.get("RESQNET_ROTATE_PASSWORDS", "").strip() == "1"
 DATA_KEY = os.environ.get("RESQNET_DATA_KEY", "").strip() or None
 DATA_KEYS_RAW = os.environ.get("RESQNET_DATA_KEYS", "").strip() or None
-DATA_KEYS = json.loads(DATA_KEYS_RAW) if DATA_KEYS_RAW else None
+DATA_KEYS = parse_keyring_json(DATA_KEYS_RAW) if DATA_KEYS_RAW else None
 ACTIVE_KEY_ID = os.environ.get("RESQNET_ACTIVE_KEY_ID", "").strip() or None
 if IS_PRODUCTION and not (DATA_KEY or DATA_KEYS):
     raise RuntimeError("RESQNET_DATA_KEY or RESQNET_DATA_KEYS must be set in production to encrypt callback numbers at rest.")
@@ -62,7 +62,20 @@ SESSION_COOKIE = "resqnet_session"
 SESSION_TTL_S = int(os.environ.get("RESQNET_SESSION_TTL_S", "3600"))
 SESSION_IDLE_TTL_S = int(os.environ.get("RESQNET_SESSION_IDLE_TTL_S", "1800"))
 COOKIE_SECURE = os.environ.get("RESQNET_COOKIE_SECURE", "").strip() == "1"
-TRUSTED_PROXY_HOPS = max(0, int(os.environ.get("RESQNET_TRUSTED_PROXY_HOPS", "0") or "0"))
+def _parse_trusted_proxy_hops(raw):
+    s = (raw or "0").strip()
+    if not s:
+        return 0
+    try:
+        hops = int(s)
+    except ValueError as exc:
+        raise RuntimeError("RESQNET_TRUSTED_PROXY_HOPS must be an integer between 0 and 16") from exc
+    if not (0 <= hops <= 16):
+        raise RuntimeError("RESQNET_TRUSTED_PROXY_HOPS must be between 0 and 16")
+    return hops
+
+
+TRUSTED_PROXY_HOPS = _parse_trusted_proxy_hops(os.environ.get("RESQNET_TRUSTED_PROXY_HOPS", "0"))
 def _parse_trusted_proxy_networks(raw_csv):
     nets = []
     for item in (raw_csv or "").split(","):
@@ -80,6 +93,8 @@ TRUSTED_PROXIES = {
     x.strip() for x in os.environ.get("RESQNET_TRUSTED_PROXIES", "").split(",") if x.strip()
 }
 TRUSTED_PROXY_NETWORKS = _parse_trusted_proxy_networks(os.environ.get("RESQNET_TRUSTED_PROXIES", ""))
+if TRUSTED_PROXY_HOPS > 0 and not TRUSTED_PROXY_NETWORKS:
+    raise RuntimeError("RESQNET_TRUSTED_PROXY_HOPS > 0 requires valid entries in RESQNET_TRUSTED_PROXIES")
 
 
 def _parse_ip(value):

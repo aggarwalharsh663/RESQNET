@@ -14,9 +14,17 @@ with an explicit acknowledgement from the receiving facility.
 
 ---
 
-## 1. Quick Start (Python standard library only — nothing to install)
+## 1. Quick Start (Python 3.9+ + `cryptography==51.0.1`)
 
-Requires **Python 3.9 or newer**. Uses only the Python standard library: no `pip`, no external database server, no CDN.
+Requires **Python 3.9 or newer** and one pinned external Python package (`cryptography==51.0.1` in `requirements.txt`, used for vetted AES-256-GCM callback encryption and HKDF/PBKDF2 key derivation). No external database server or CDN is required.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
+python3 -m pip install -r requirements.txt
+```
+
+*(Offline environments: pre-download wheels on a connected machine with `pip download -r requirements.txt -d wheelhouse`, then install with `pip install --no-index --find-links=wheelhouse -r requirements.txt`. Check security advisories before bumping the pinned version in `requirements.txt`.)*
 
 ### Windows one-click launch
 
@@ -62,7 +70,7 @@ py -m unittest discover -s tests -t .
 
 *(On Linux/macOS, substitute `python3` for `py`.)*
 
-Currently **182 automated tests** across 36 test modules cover core state-machine rules, individual per-account authentication & anti-impersonation, persistent password rotation, server-enforced `must_change_password`, real operator ownership & reassignment, mandatory closure reasons & state-based note/escalation policies, facility summary reassignment & dual timers, crash-atomic single-transaction idempotency, SQL-aggregated metrics & full frontend/backend pagination, TOCTOU duplicate gating, deterministic timeout races, hashed witness tokens & existence-oracle closure, hardened redaction, durable bounded SQLite sessions/rate limits (fail-closed capacity, no active eviction) & CIDR-validated trusted proxies, strict legacy session rejection, HTTP hardening, and clean release packaging.
+Currently **192 automated tests** across 39 test modules cover core state-machine rules, individual per-account authentication & anti-impersonation, persistent password rotation, server-enforced `must_change_password`, real operator ownership & reassignment, mandatory closure reasons & state-based note/escalation policies, facility summary reassignment & dual timers, crash-atomic single-transaction idempotency, SQL-aggregated metrics & full frontend/backend pagination, TOCTOU duplicate gating, deterministic timeout races, hashed witness tokens & existence-oracle closure, hardened redaction, durable bounded SQLite sessions/rate limits (fail-closed capacity, no active eviction) & CIDR-validated trusted proxies, strict legacy session rejection, HTTP hardening, and clean release packaging.
 
 ### Clean release packaging
 
@@ -150,14 +158,16 @@ All endpoints enforce bounded, indexed SQLite-backed rate limits (`429` + `Retry
 resqnet-poc/
   start.bat                        Windows one-click launcher (`start.bat fast`)
   build_release.py                 Clean ZIP packager + SHA-256 checksum
+  preflight.py                     Production deployment security preflight checker
   rotate_keys.py                   Callback AEAD key-rotation & blind-index migration CLI
   rotate_password.py               Explicit administrative password-rotation CLI
   sanitize_db.py                   WAL checkpoint, expiry prune & VACUUM maintenance CLI
-  server.py                        Hardened stdlib HTTP server + JSON API
+  requirements.txt                 Pinned dependency (cryptography==51.0.1)
+  server.py                        Hardened HTTP server + JSON API
   simulate.py                      Scripted synthetic run with simulated clock
   resqnet/core.py                  SQLite store, auth, sessions, rate limits, idempotency, state machine, metrics
   static/                          No-build SPA (index.html, app.js, style.css)
-  tests/                           182 unit, security, API, perf & concurrency tests
+  tests/                           192 unit, security, API, perf & concurrency tests
   LICENSE                          MIT License
   .gitignore / .gitattributes      Repo hygiene & line-ending config
 ```

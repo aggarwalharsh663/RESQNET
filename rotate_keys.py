@@ -9,7 +9,7 @@ import json
 import os
 import sys
 
-from resqnet.core import RuleError, Store
+from resqnet.core import RuleError, Store, parse_keyring_json
 
 
 def main(argv=None):
@@ -35,9 +35,9 @@ def main(argv=None):
         print(f"ERROR: Environment variable {args.keys_env!r} is missing or empty.", file=sys.stderr)
         return 1
     try:
-        keyring = json.loads(raw)
-    except Exception:
-        print(f"ERROR: {args.keys_env!r} must be valid JSON mapping key_id -> key.", file=sys.stderr)
+        keyring = parse_keyring_json(raw)
+    except RuleError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
     try:

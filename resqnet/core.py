@@ -1,6 +1,6 @@
 """RESQNET core: incident record, role-checked state machine, atomic audit trail.
 
-Plain Python + SQLite (standard library only).
+Plain Python + SQLite (requires cryptography==51.0.1 for AES-256-GCM callback encryption; see requirements.txt).
 All data is synthetic. This prototype never contacts a real emergency service.
 """
 import base64
@@ -158,7 +158,11 @@ REDACT_LABEL_PHONE_RE = re.compile(
     r"\b(?:call(?:\s+me)?|callback|contact|phone|mob(?:ile)?|whatsapp|tel)\b[:\s\-]*(?:at\s+)?[+\d][\d\s\-.()]{6,}\d",
     re.IGNORECASE,
 )
-REDACT_ADDR_RE = re.compile(r"\b(?:flat|house|door|apt|apartment|plot|villa|street|road|lane|block|sector)\s*(?:no\.?|#)?\s*[A-Za-z0-9\-/]+\b", re.IGNORECASE)
+REDACT_ADDR_RE = re.compile(
+    r"\b(?:flat|house|door|apt|apartment|plot|villa|block|sector)\s*(?:no\.?|#)?\s*(?=[A-Za-z0-9\-/]*\d)[A-Za-z0-9\-/]+\b"
+    r"|\b(?:street|road|lane)\s*(?:no\.?|#)?\s*(?=[A-Za-z0-9\-/]*\d)[A-Za-z0-9\-/]+\b",
+    re.IGNORECASE,
+)
 
 MAX_LANDMARK_LEN = 120
 MAX_CONTEXT_LEN = 280
@@ -264,7 +268,7 @@ def _redact_name_match(m):
     prefix = full[: len(full) - len(cand)]
     has_sep = any(ch in prefix for ch in (":", "-")) or re.search(r"\bis\s+$", prefix, re.IGNORECASE)
     first_word = cand.split()[0].lower().rstrip(".,;")
-    if not has_sep and first_word in _NON_NAME_WORDS:
+    if first_word in _NON_NAME_WORDS:
         return full
     # Also stop before trailing common words like "near", "is", "was" in unpunctuated phrases.
     if not has_sep:
@@ -297,6 +301,42 @@ def _xor_keystream(key, nonce, data):
         pos += take
         counter += 1
     return bytes(out)
+
+
+KEY_ID_RE = re.compile(r"^[A-Za-z0-9._\-]{1,32}$")
+MIN_DATA_PASSPHRASE_LEN = 16
+MAX_KEYRING_JSON_BYTES = 16_384
+
+
+def parse_keyring_json(raw_json):
+    """Strictly parse RESQNET_DATA_KEYS JSON rejecting duplicate key IDs, oversized configs, and bad types."""
+    if not isinstance(raw_json, str) or not raw_json.strip():
+        raise RuleError("RESQNET_DATA_KEYS must be a non-empty JSON object")
+    if len(raw_json.encode("utf-8")) > MAX_KEYRING_JSON_BYTES:
+        raise RuleError("RESQNET_DATA_KEYS exceeds maximum allowed size")
+
+    def _no_dups(pairs):
+        out = {}
+        for k, v in pairs:
+            if k in out:
+                raise RuleError(f"Duplicate key_id in RESQNET_DATA_KEYS: {k!r}")
+            out[k] = v
+        return out
+
+    try:
+        parsed = json.loads(raw_json, object_pairs_hook=_no_dups)
+    except RuleError:
+        raise
+    except Exception as exc:
+        raise RuleError("RESQNET_DATA_KEYS must be valid JSON mapping key_id -> key") from exc
+    if not isinstance(parsed, dict) or not parsed:
+        raise RuleError("RESQNET_DATA_KEYS must be a non-empty JSON object")
+    for k, v in parsed.items():
+        if not isinstance(k, str) or not KEY_ID_RE.match(k):
+            raise RuleError(f"Invalid key_id in RESQNET_DATA_KEYS: {k!r}")
+        if not isinstance(v, str) or not v.strip():
+            raise RuleError(f"Invalid key material for key_id={k!r}")
+    return parsed
 
 
 def derive_callback_keys(data_key, key_id="k1"):
@@ -333,6 +373,11 @@ def derive_callback_keys(data_key, key_id="k1"):
         raise ValueError("Unsupported data_key type")
 
     if is_passphrase:
+        if len(raw_bytes) < MIN_DATA_PASSPHRASE_LEN:
+            raise RuleError(
+                f"Passphrase RESQNET_DATA_KEY must be at least {MIN_DATA_PASSPHRASE_LEN} characters; "
+                "prefer a random 256-bit 'base64:...' or 'hex:...' key"
+            )
         salt = f"resqnet-callback-kdf-v2:{key_id}".encode("utf-8")
         kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=PBKDF2_ITERATIONS)
         ikm = kdf.derive(raw_bytes)
@@ -731,10 +776,11 @@ class Store:
             if not isinstance(data_keys, dict) or not data_keys:
                 raise RuleError("data_keys must be a non-empty dict of {key_id: key}")
             for kid, kval in data_keys.items():
-                kid_s = str(kid).strip()
-                if not kid_s or ":" in kid_s:
+                if not isinstance(kid, str) or not KEY_ID_RE.match(kid):
                     raise RuleError(f"Invalid key_id: {kid!r}")
-                self._keyring[kid_s] = derive_callback_keys(kval, key_id=kid_s)
+                if kid in self._keyring:
+                    raise RuleError(f"Duplicate key_id: {kid!r}")
+                self._keyring[kid] = derive_callback_keys(kval, key_id=kid)
             self._key_id = str(active_key_id or next(iter(self._keyring))).strip()
             if self._key_id not in self._keyring:
                 raise RuleError(f"active_key_id={self._key_id!r} is not present in data_keys")

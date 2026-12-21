@@ -32,6 +32,17 @@ if not defined PY_CMD (
   exit /b 1
 )
 
+%PY_CMD% -c "import cryptography" >nul 2>nul
+if errorlevel 1 (
+  echo.
+  echo [ERROR] Missing required dependency: cryptography
+  echo Install pinned dependencies with:
+  echo   %PY_CMD% -m pip install -r requirements.txt
+  echo.
+  pause
+  exit /b 1
+)
+
 echo.
 echo ============================================================
 echo   RESQNET Proof of Concept
